@@ -6,7 +6,8 @@ aqui fica o que muda.
 ## Onde estamos
 
 **Plano ativo:** `docs/superpowers/plans/2026-07-31-fundacao-passos-0-3.md`
-**Task atual:** Features do anúncio (5 e 6 bloqueadas — ver abaixo)
+**Task atual:** v1.4.0 — rodada de segurança (auditoria) + integração de balança.
+Build gerado, aguardando revisão da árvore e tag.
 **Spec:** `docs/superpowers/specs/2026-07-31-remodelagem-tapedido-design.md`
 
 ## Contexto que não está no código
@@ -240,6 +241,16 @@ O passo 3 é o portão e não dá para apressar: depende do auto-update chegar n
 máquina do cliente. Enquanto a RLS não vira, nada está quebrado — mas os dados
 das 10 tabelas seguem legíveis por qualquer um com a chave anon.
 
+**Atualização 03/09 — o mesmo portão vale para a tabela `licencas`.** A
+auditoria confirmou que `anon` tem hoje SELECT em `chave`/`status`/`machine_id`
+e UPDATE de ativação em `licencas` (RLS com `qual=true`). Com a chave anon, que
+vai dentro do instalador, dá para **listar o estoque de chaves não vendidas e
+ativar qualquer uma de graça**. A v1.4.0 remove do app os dois fallbacks que
+exigiam esse GRANT, mas revogar o GRANT antes de a 1.4.0 estar rodando nas
+lojas quebra a ativação de quem ainda está em versão antiga. Ordem: publicar a
+1.4.0 → confirmar que os PDVs atualizaram → revogar SELECT/UPDATE de `anon` em
+`licencas`.
+
 ## Próximo
 
 1. Publicar o app do garçom e uma release do PDV (ambos pedem confirmação —
@@ -419,8 +430,177 @@ sem passar pela tela de Cardápio.
 os fluxos desta rodada) explicitamente adiada pelo usuário pra depois da
 release ("deixa para testar só no final").
 
+## v1.4.0 — rodada de segurança e balança (03/09)
+
+Auditoria completa do projeto (segurança + integridade de dados) seguida da
+correção de 5 dos 10 achados. O recorte foi do usuário: entrou o que é barato e
+de alto impacto, ficou para depois o que exige decisão de produto ou dinheiro.
+
+195 testes verdes (eram 131 antes da rodada), `build:react` limpo, instalador
+`tapedido-food-setup-1.4.0.exe` gerado com `--publish never`.
+
+### Licenciamento sem fallback local
+
+Os dois blocos que consultavam e **escreviam** em `licencas` direto pelo client
+Supabase — um em `licenca.ativar`, outro em `verificarPeriodicamente` — foram
+removidos. Rodavam com a chave anon, que vai dentro do binário distribuído, e
+eram o motivo pelo qual o GRANT de `anon` precisava continuar aberto. Toda
+ativação e verificação passa agora só pelas Edge Functions `licenca-ativar` e
+`licenca-verificar`, que rodam com service role.
+
+Com a Edge fora do ar a ativação falha com mensagem clara em vez de contornar
+por fora. É o preço aceito: fallback que contorna autenticação é a própria
+falha de segurança.
+
+Guarda de regressão em `test/licenca.test.js`: o teste lê o fonte de `db.js`,
+`main.js`, `supabaseSync.js`, `sessaoSupabase.js` e `supabaseClient.js` e falha
+se `from('licencas')` reaparecer em qualquer um deles.
+
+As Edge Functions já distinguiam os quatro casos de erro com mensagem própria
+(não encontrada / revogada / já ativada em outra máquina / erro interno), então
+não foram tocadas. Detalhe conhecido: respostas 4xx e 5xx são achatadas pelo
+`supabase-js` em `error`, e o app as mostra como falha de conexão — só os casos
+de negócio (HTTP 200 com `sucesso:false`) chegam com o texto exato.
+
+### Fechamento de mesa atômico
+
+Era o buraco mais caro. `Mesas.jsx` fazia três chamadas IPC soltas — caixa,
+comanda, pedido — cada uma com seu próprio `catch`. Uma queda entre a primeira
+e a terceira deixava **dinheiro no caixa sem pedido no histórico**, a mesma
+classe de bug que já tinha escondido meses de venda de salão. Pior: a UI
+limpava a mesa antes das chamadas, então ela ficava verde mesmo com tudo
+falhando.
+
+Agora existe `mesas.fecharConta` (IPC `mesas:fecharConta`), que roda os três
+passos numa `db.transaction`. O sync com o Supabase acontece **depois** do
+commit — rede não pode acontecer dentro de transação do SQLite. A UI só libera
+a mesa depois de sucesso confirmado.
+
+Para isso o fechamento local de comanda foi separado do sync (`fecharComandaLocal`
+e `sincronizarFechamentoComanda`); `comandas.fechar` foi reescrita sobre os
+mesmos helpers e mantém o comportamento.
+
+O teste de atomicidade injeta falha de verdade (`DROP TABLE itens_pedido` no
+meio) e confirma que caixa, pedido, comanda e mesa voltam ao estado anterior.
+
+### Instância única e dedupe garantido pelo banco
+
+Faltava `app.requestSingleInstanceLock()`. Duas instâncias abriam o mesmo
+SQLite e geravam número de pedido repetido, duas sessões de caixa abertas e
+venda lançada em dobro. A segunda instância agora devolve o foco para a
+primeira e sai.
+
+O dedupe de `ref_externa` era um SELECT **fora** da transação — as duas
+instâncias atravessavam o check antes de qualquer INSERT. Passou para dentro da
+transação, com um índice `UNIQUE` parcial como última linha de defesa, e o erro
+de constraint é tratado como duplicata.
+
+`pedidos.criar`, `caixa.abrir`, `lancarVenda` e os ajustes de caixa passaram a
+usar `BEGIN IMMEDIATE`: o `BEGIN` deferido não protege entre processos, ele só
+descobre o conflito na hora de escrever.
+
+### Migration automática de `ref_externa` duplicada
+
+O índice único não é criado num banco que já tem duplicata gravada. Em vez de
+depender de alguém rodar script em cada loja, a limpeza virou migration, que
+roda sozinha a cada abertura do app, antes de qualquer tela.
+
+Para cada grupo duplicado mantém a linha de **menor `id`** — a ordem real de
+gravação atribuída pelo SQLite, imune a relógio de máquina que anda para trás
+ou empata no mesmo segundo, ao contrário de `criado_em`.
+
+Também **desconta o valor do total da sessão de caixa, inclusive de sessões já
+fechadas**. Os dois únicos caminhos que inserem em `caixa_movimentacoes` somam
+no total da sessão na mesma transação, então a duplicata contou duas vezes lá
+também; apagar a linha sem descontar deixaria o caixa mais errado do que antes.
+Forma de pagamento fora das quatro colunas conhecidas não é descontada, porque
+nunca somou em coluna nenhuma. Decisão do usuário, tomada com o efeito sobre
+sessões fechadas explícito.
+
+Tudo fica registrado na tabela nova `migration_log` — uma linha por
+movimentação removida, com ids, valor, forma, sessão, coluna ajustada e
+timestamps. É o histórico para quando um cliente reclamar de caixa.
+
+Idempotente de verdade: sem duplicata, não toca em nada.
+
+`scripts/diagnostico-ref-externa.js` continua no repositório, mas **como
+ferramenta de suporte, não como etapa de release** — lê um `.db` de fora, em
+modo somente-leitura, e mostra o que a limpeza automática removeu.
+
+### Whitelist de protocolo no `openExternal`
+
+`ipcMain.handle('shell:openExternal', (_, url) => shell.openExternal(url))`
+aceitava qualquer string do renderer. No Windows, `file:///C:/...exe` executa o
+binário — qualquer XSS futuro viraria execução de código. Agora passa por
+`electron/urlExterna.js`, que aceita só `https:`, `http:`, `mailto:` e `tel:`.
+Usa `new URL()` em vez de comparar prefixo, senão `https-evil://` passaria.
+
+### Sangria e suprimento transacionais
+
+`INSERT` da movimentação e `UPDATE` do total da sessão eram duas operações
+soltas, e nenhuma das duas validava sinal. **Sangria negativa aumentava o
+caixa**, porque `total_sangria` é subtraído no fechamento. Agora as duas viram
+uma transação só e valor não positivo é recusado. `caixa.abrir` também recusa
+valor inicial negativo.
+
+### Balança Toledo/Filizola
+
+A integração antiga era um regex genérico que procurava qualquer número na
+linha, com `ReadlineParser` quebrando em `\r\n` — errado para um protocolo
+binário cujo terminador pode ser ETX. `electron/balanca.js` foi reescrito com
+leitura por byte e framing STX/ETX real: pacote é STX + 5 dígitos ASCII + CR ou
+ETX, e o corpo é validado antes de virar peso. Pacote corrompido, truncado ou
+com sinal negativo nunca vira leitura válida — vira log ou "peso indisponível".
+
+Dois modos, selecionáveis em Configurações: **Contínuo** (a balança envia
+sozinha) e **Sob demanda (ENQ)** (o PDV escreve `0x05` e espera resposta, com
+timeout de 1s e erro explícito). Os dois existem porque o parâmetro C14 da
+Prix Plus decide qual vale, e isso não dá para descobrir lendo código.
+
+Outras correções da mesma frente: conexão automática no boot (antes o operador
+tinha que clicar "Conectar" toda vez que abria o PDV); evento de status para o
+renderer saber que a balança caiu; peso com validade de 3 segundos no
+`ModalPeso`, senão o último valor ficava na tela em verde como se fosse atual;
+e `asarUnpack` de `@serialport/**` — sem isso o binding nativo ficava preso
+dentro do asar e a integração inteira falharia em produção.
+
+**Modo Diagnóstico** em Configurações → Balança: captura os bytes crus da porta
+em hexa com timestamp, sem filtro nenhum, com botão de copiar tudo. Existe
+porque o teste com a balança real acontece na loja do cliente, sem acesso
+físico nosso — é a única forma de descobrir qual protocolo o C14 está usando.
+
+### Achados da auditoria que ficaram para depois
+
+Recorte do usuário, por ordem do relatório:
+
+- **#2 — sem tolerância offline.** `ultima_verificacao` é gravada em três
+  lugares e **nunca lida**. Licença forjada no SQLite local funciona
+  indefinidamente enquanto a máquina ficar sem rede. Depende de decisão de
+  produto: quantos dias o app tolera sem revalidar.
+- **#3 — restore de backup aceita banco arbitrário.** A validação só confere
+  que existe uma tabela `pedidos`. Um `.db` preparado pode trazer licença
+  ativada ou dados financeiros forjados.
+- **#7 — nome de coluna interpolado no SQL** em `loja.update`,
+  `produtos.atualizar`, `mesas.atualizar`, `fornecedores.atualizar` e
+  `zonas.atualizar`. Os valores são parametrizados; as chaves do payload, não.
+  O padrão certo já existe no projeto (`entregadores`, `colaboradores`,
+  `config.update`).
+- **#9 — auto-update sem assinatura de código.** Sem certificado, o
+  electron-updater não tem publisher para verificar; a integridade fica no
+  SHA512 do `latest.yml` servido por HTTPS.
+- **#10 — dinheiro em float sem arredondamento.** Não existe um `toFixed` ou
+  `Math.round` em nenhum lugar de `db.js`; os totais da sessão acumulam float.
+
 ## Pendente
 
+- **Confirmar em campo qual modo da balança funciona** (Contínuo ou ENQ) com a
+  Prix Plus real, usando o Modo Diagnóstico. Não dá para saber lendo código.
+- **Revogar SELECT/UPDATE de `anon` em `licencas`** — só depois de confirmar
+  que os PDVs atualizaram para a 1.4.0 (ver bloqueio acima).
+- **Alerta de downtime das Edge Functions** — não há nada configurado no
+  repositório (sem `config.toml`, sem webhook, sem log drain). Se existe algo
+  no painel do Supabase, não dá para verificar pelo código.
+- **Achados #2, #3, #7, #9 e #10 da auditoria** — ver seção acima.
 - **Item 2 (parte 2)** — decisão de modelagem: `menu_items` hoje é o próprio
   produto vendável, sem insumo/ficha técnica. Aguardando o usuário — próxima
   atualização.

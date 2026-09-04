@@ -66,6 +66,38 @@ do garçom grava `PIX`/`Débito`/`cartao de credito`. `APELIDOS_PAGAMENTO`
 normaliza. Forma não mapeada grava a movimentação mas **não soma** em nenhum
 total da sessão — o caixa fecha sem bater e sem explicação.
 
+**Uma migration apaga linha de `caixa_movimentacoes` sozinha.** A cada abertura
+do app, `limparRefExternaDuplicada` (em `db.js`, logo depois de
+`normalizarFormaPagamento`) procura `ref_externa` repetida, mantém a linha de
+**menor id** e apaga as outras — **descontando o valor do total da sessão de
+caixa, inclusive de sessões já fechadas**. É intencional: os dois caminhos que
+inserem movimentação somam no total na mesma transação, então a duplicata
+contou duas vezes lá também. Antes de tratar um total "errado" como bug novo,
+consultar a tabela `migration_log`, que registra cada remoção com ids, valor,
+sessão e coluna ajustada.
+
+**`caixa_movimentacoes.ref_externa` tem índice único parcial**
+(`idx_caixa_mov_ref`, só onde não é NULL). Inserir duplicata falha por
+constraint, não passa em silêncio. `lancarVenda` já trata esse erro como
+duplicata; qualquer caminho novo que insira movimentação precisa fazer o mesmo.
+Sangria, suprimento e venda de balcão gravam NULL de propósito — por isso o
+índice é parcial.
+
+**Fechar conta de mesa é uma transação só.** `mesas.fecharConta` (IPC
+`mesas:fecharConta`) lança no caixa, fecha a comanda e cria o pedido dentro de
+uma `db.transaction`. Não voltar a chamar `caixa.registrarVenda`,
+`comandas.fechar` e `pedidos.criar` soltos do renderer: era exatamente isso que
+deixava dinheiro no caixa sem pedido quando o app caía no meio. Sync com o
+Supabase acontece **depois** do commit — rede dentro de transação do SQLite
+segura o banco inteiro.
+
+**Licença não tem mais fallback local.** Ativação e verificação passam só pelas
+Edge Functions `licenca-ativar` e `licenca-verificar`. Qualquer acesso direto à
+tabela `licencas` a partir do app é **regressão de segurança, não conserto**: a
+chave anon vai dentro do binário distribuído, e o GRANT que esse acesso exige
+permite listar as chaves não vendidas e ativar de graça. `test/licenca.test.js`
+falha se `from('licencas')` reaparecer no código.
+
 **`better-sqlite3` está compilado para o ABI do Electron (119).** O Node do
 sistema (v24, ABI 137) não carrega. Qualquer script que toque o banco roda com
 `ELECTRON_RUN_AS_NODE=1 electron ...`, nunca com `node ...`.
