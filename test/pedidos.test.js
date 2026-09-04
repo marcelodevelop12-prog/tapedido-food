@@ -69,3 +69,22 @@ describe('pedidos.criar', () => {
     expect(ctx.db.pedidos.getById(pedido.id).itens[0].nome_item).toBe('Pastel')
   })
 })
+
+// ── Numeracao entre conexoes (auditoria #5) ──────────────────────────────────
+
+describe('numero do pedido com outra conexao escrevendo', () => {
+  it('nao reaproveita numero ja gravado por outra conexao', () => {
+    // Duas instancias do app abrem o mesmo arquivo. Se o numero fosse lido uma
+    // vez e reaproveitado, as duas gravariam o mesmo numero de pedido.
+    const Database = require('better-sqlite3')
+    const outra = new Database(process.env.TAPEDIDO_DB_PATH)
+    outra.prepare(`
+      INSERT INTO pedidos (numero_pedido, tipo_entrega, subtotal, total, status, criado_em, atualizado_em)
+      VALUES (50, 'entrega', 10, 10, 'recebido', ?, ?)
+    `).run(new Date().toISOString(), new Date().toISOString())
+    outra.close()
+
+    const novo = ctx.db.pedidos.criar({ tipoEntrega: 'entrega', total: 10, subtotal: 10, itens: [] })
+    expect(novo.numero_pedido).toBe(51)
+  })
+})

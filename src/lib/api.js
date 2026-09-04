@@ -166,6 +166,11 @@ function mockApi() {
       criar: async (d) => { const n = { ...d, id: Date.now(), status: 'livre' }; mesas.push(n); return n },
       atualizar: async (d) => { const i = mesas.findIndex(m => m.id === d.id); if (i >= 0) mesas[i] = { ...mesas[i], ...d }; return mesas[i] },
       deletar: async (id) => { mesas = mesas.filter(m => m.id !== id); return { sucesso: true } },
+      fecharConta: async (d) => {
+        const i = mesas.findIndex(m => m.id === d.mesaId)
+        if (i >= 0) mesas[i] = { ...mesas[i], status: 'livre' }
+        return { sucesso: true, pedido: { id: Date.now(), numero_pedido: 1, tipo_entrega: 'mesa', total: d.total } }
+      },
     },
     comandas: {
       abrir: async (mesaId) => ({ id: Date.now(), mesa_id: mesaId, status: 'aberta', total: 0, itens: [], aberto_em: new Date().toISOString() }),
@@ -433,12 +438,18 @@ function mockApi() {
       openExternal: async (url) => { window.open(url, '_blank') },
     },
     balanca: {
-      listarPortas: async () => [],
-      conectar:     async () => false,
-      desconectar:  async () => true,
-      status:       async () => false,
-      onPeso:       () => {},
-      offPeso:      () => {},
+      listarPortas:  async () => [],
+      conectar:      async () => ({ ok: false, erro: 'balanca so funciona no app instalado' }),
+      desconectar:   async () => true,
+      status:        async () => false,
+      solicitar:     async () => ({ ok: false, erro: 'balanca so funciona no app instalado' }),
+      ultimaLeitura: async () => null,
+      onPeso:        () => () => {},
+      onStatus:      () => () => {},
+      diagIniciar:   async () => ({ ok: false, erro: 'balanca so funciona no app instalado' }),
+      diagParar:     async () => ({ ok: true }),
+      diagAtivo:     async () => false,
+      onDiagnostico: () => () => {},
     },
     update: {
       verificar:        async () => {},

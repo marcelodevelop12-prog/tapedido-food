@@ -30,4 +30,16 @@ function abrirBancoLimpo() {
   }
 }
 
-module.exports = { abrirBancoLimpo }
+/**
+ * Reabre o mesmo arquivo de banco num modulo novo, como se o app tivesse sido
+ * fechado e aberto de novo. E assim que as migrations rodam de verdade: no
+ * require de db.js, uma vez por inicializacao.
+ */
+function reabrirBanco(arquivo) {
+  process.env.TAPEDIDO_DB_PATH = arquivo
+  const caminhoModulo = require.resolve('../../electron/database/db.js')
+  delete require.cache[caminhoModulo]
+  return require(caminhoModulo)
+}
+
+module.exports = { abrirBancoLimpo, reabrirBanco }

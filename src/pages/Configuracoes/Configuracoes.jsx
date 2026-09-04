@@ -32,6 +32,8 @@ export default function Configuracoes() {
   const [testandoImpressao, setTestandoImpressao] = useState(false)
   const [balancaConectada, setBalancaConectada] = useState(false)
   const [pesoTeste, setPesoTeste] = useState(null)
+  const [diagAtivo, setDiagAtivo] = useState(false)
+  const [diagLinhas, setDiagLinhas] = useState([])
   const [testando, setTestando] = useState(false)
   const [versaoApp, setVersaoApp] = useState('1.0.0')
   const [updateStatus, setUpdateStatus] = useState(null) // null | 'verificando' | 'atualizado'
@@ -337,6 +339,27 @@ export default function Configuracoes() {
     } catch { toast.error('Erro ao alterar colaborador') }
   }
 
+  // Assina uma vez na montagem, nao no clique de conectar: assim o display
+  // reflete tambem a conexao automatica feita no boot do app.
+  useEffect(() => {
+    if (!isElectron) return
+    const offPeso = window.api.balanca.onPeso(l => setPesoTeste(l.peso))
+    const offStatus = window.api.balanca.onStatus(st => {
+      setBalancaConectada(st.conectado)
+      if (!st.conectado) {
+        setPesoTeste(null)
+        if (st.erro) toast.error(`Balança desconectada: ${st.erro}`)
+      }
+    })
+    const offDiag = window.api.balanca.onDiagnostico(d => {
+      // Teto para a tela nao virar um bloco de memoria numa captura longa; o
+      // que interessa e o padrao dos ultimos pacotes, nao o historico inteiro.
+      setDiagLinhas(prev => [...prev, d.linha].slice(-2000))
+    })
+    window.api.balanca.diagAtivo().then(setDiagAtivo)
+    return () => { offPeso(); offStatus(); offDiag() }
+  }, [])
+
   async function carregarPortas() {
     try {
       const portas = await (isElectron ? window.api.balanca.listarPortas() : Promise.resolve([]))
@@ -354,23 +377,67 @@ export default function Configuracoes() {
     setTestando(true)
     setPesoTeste(null)
     try {
-      const ok = await window.api.balanca.conectar(config.balanca_porta, config.balanca_baud || 9600)
-      if (ok) {
-        setBalancaConectada(true)
-        toast.success('Balança conectada!')
-        // Listen for one reading to confirm
-        window.api.balanca.onPeso((peso) => setPesoTeste(peso))
+      const r = await window.api.balanca.conectar({
+        porta: config.balanca_porta,
+        baud: config.balanca_baud || 9600,
+        modo: config.balanca_modo || 'continuo',
+      })
+      if (r?.ok) {
+        // Nao marca conectado aqui: a porta abre em outro tick e quem confirma
+        // (ou desmente) e o evento de status vindo do processo principal.
+        toast.success('Abrindo a porta da balança...')
       } else {
-        toast.error('Não foi possível conectar. Verifique a porta e o baud rate.')
+        toast.error(r?.erro || 'Não foi possível conectar. Verifique a porta e o baud rate.')
       }
     } finally {
       setTestando(false)
     }
   }
 
+  // No modo sob demanda a balança fica muda até receber ENQ, então o teste
+  // precisa pedir a leitura em vez de esperar que ela apareça sozinha.
+  async function solicitarPesoTeste() {
+    setTestando(true)
+    try {
+      const r = await window.api.balanca.solicitar()
+      if (r?.ok) setPesoTeste(r.peso)
+      else { setPesoTeste(null); toast.error(r?.erro || 'Sem leitura') }
+    } finally {
+      setTestando(false)
+    }
+  }
+
+  async function alternarDiagnostico() {
+    if (diagAtivo) {
+      await window.api.balanca.diagParar()
+      setDiagAtivo(false)
+      return
+    }
+    const r = await window.api.balanca.diagIniciar()
+    if (r?.ok) { setDiagLinhas([]); setDiagAtivo(true) }
+    else toast.error(r?.erro || 'Conecte a balança antes de capturar')
+  }
+
+  async function copiarDiagnostico() {
+    const texto = diagLinhas.join('\n')
+    if (!texto) { toast.error('Nada capturado ainda'); return }
+    try {
+      await navigator.clipboard.writeText(texto)
+      toast.success(`${diagLinhas.length} linhas copiadas!`)
+    } catch {
+      // navigator.clipboard falha fora de contexto seguro; o textarea sempre vai.
+      const ta = document.createElement('textarea')
+      ta.value = texto
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      ok ? toast.success(`${diagLinhas.length} linhas copiadas!`) : toast.error('Não foi possível copiar')
+    }
+  }
+
   async function desconectarBalanca() {
     if (isElectron) await window.api.balanca.desconectar()
-    window.api?.balanca.offPeso()
     setBalancaConectada(false)
     setPesoTeste(null)
     toast.success('Balança desconectada')
@@ -871,7 +938,7 @@ export default function Configuracoes() {
 
       {aba === 'balanca' && (
         <div className="max-w-2xl space-y-5">
-          <form onSubmit={async (e) => { e.preventDefault(); setSalvando(true); try { await api.config.update({ balanca_porta: config.balanca_porta, balanca_baud: config.balanca_baud || 9600 }); toast.success('Configuração da balança salva!') } catch { toast.error('Erro ao salvar') } finally { setSalvando(false) } }} className="bg-white rounded-xl shadow-sm border border-gray-100 p-6 space-y-5">
+          <form onSubmit={async (e) => { e.preventDefault(); setSalvando(true); try { await api.config.update({ balanca_porta: config.balanca_porta, balanca_baud: config.balanca_baud || 9600, balanca_modo: config.balanca_modo || 'continuo' }); toast.success('Configuração da balança salva!') } catch { toast.error('Erro ao salvar') } finally { setSalvando(false) } }} className="bg-white rounded-xl shadow-sm border border-gray-100 p-6 space-y-5">
             <h3 className="font-semibold text-gray-800">Configuração da Balança</h3>
 
             <div className="grid grid-cols-2 gap-4">
@@ -918,24 +985,47 @@ export default function Configuracoes() {
                 <p className="text-xs text-gray-400 mt-1">Padrão: 9600 (Toledo, Filizola, Urano)</p>
               </div>
 
-              <div className="flex items-end">
+              <div>
+                <label className="block text-sm font-medium text-gray-700 mb-1">Modo de leitura</label>
+                <select
+                  value={config.balanca_modo || 'continuo'}
+                  onChange={e => setConfig(p => ({ ...p, balanca_modo: e.target.value }))}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-orange-500"
+                >
+                  <option value="continuo">Contínuo — a balança envia sozinha</option>
+                  <option value="enq">Sob demanda (ENQ) — o PDV pede o peso</option>
+                </select>
+                <p className="text-xs text-gray-400 mt-1">Depende do parâmetro <strong>C14</strong> gravado na balança. Se um modo não ler nada, teste o outro.</p>
+              </div>
+
+              <div className="col-span-2 flex items-end gap-2">
                 {!balancaConectada ? (
                   <button
                     type="button"
                     onClick={conectarBalanca}
                     disabled={testando || !config.balanca_porta}
-                    className="w-full flex items-center justify-center gap-2 bg-blue-500 hover:bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+                    className="flex-1 flex items-center justify-center gap-2 bg-blue-500 hover:bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
                   >
                     {testando ? 'Conectando...' : '⚡ Testar Conexão'}
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={desconectarBalanca}
-                    className="w-full flex items-center justify-center gap-2 bg-red-100 hover:bg-red-200 text-red-700 px-4 py-2 rounded-lg text-sm font-medium transition-colors"
-                  >
-                    Desconectar
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={solicitarPesoTeste}
+                      disabled={testando}
+                      className="flex-1 flex items-center justify-center gap-2 bg-blue-500 hover:bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50"
+                    >
+                      {testando ? 'Lendo...' : '⚖️ Ler peso agora'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={desconectarBalanca}
+                      className="flex-1 flex items-center justify-center gap-2 bg-red-100 hover:bg-red-200 text-red-700 px-4 py-2 rounded-lg text-sm font-medium transition-colors"
+                    >
+                      Desconectar
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -955,9 +1045,62 @@ export default function Configuracoes() {
               </div>
             )}
 
+            {/* Suporte tecnico remoto: o cliente roda a captura na loja e manda o
+                resultado, que e como descobrimos qual protocolo o C14 usa. */}
+            <div className="border border-gray-200 rounded-lg p-4 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h4 className="font-semibold text-gray-800 text-sm">🔬 Modo Diagnóstico</h4>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Mostra os bytes crus que a balança envia, sem filtro. Use quando o peso não aparece.
+                  </p>
+                </div>
+                <span className="shrink-0 text-xs font-mono px-2 py-1 rounded bg-gray-100 text-gray-600">
+                  {diagLinhas.length} chunks
+                </span>
+              </div>
+
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={alternarDiagnostico}
+                  disabled={!balancaConectada && !diagAtivo}
+                  className={`flex-1 px-4 py-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50 ${
+                    diagAtivo ? 'bg-red-100 hover:bg-red-200 text-red-700' : 'bg-gray-800 hover:bg-gray-900 text-white'
+                  }`}
+                >
+                  {diagAtivo ? '⏹ Parar captura' : '⏺ Iniciar captura'}
+                </button>
+                <button
+                  type="button"
+                  onClick={copiarDiagnostico}
+                  disabled={diagLinhas.length === 0}
+                  className="flex-1 px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50 transition-colors disabled:opacity-50"
+                >
+                  📋 Copiar tudo
+                </button>
+              </div>
+
+              <div className="bg-gray-950 rounded-lg p-3 h-52 overflow-auto">
+                {diagLinhas.length === 0 ? (
+                  <p className="text-xs text-gray-500 font-mono">
+                    {diagAtivo
+                      ? 'Capturando... coloque um peso na balança. Se nada aparecer, pare, troque o Modo de leitura acima e capture de novo.'
+                      : 'Nenhuma captura. Conecte a balança e clique em Iniciar captura.'}
+                  </p>
+                ) : (
+                  <pre className="text-xs text-green-400 font-mono whitespace-pre">{diagLinhas.join('\n')}</pre>
+                )}
+              </div>
+
+              {!balancaConectada && (
+                <p className="text-xs text-amber-600">Conecte a balança para liberar a captura.</p>
+              )}
+            </div>
+
             <div className="bg-blue-50 border border-blue-200 rounded-lg p-4 text-sm text-blue-700 space-y-1">
               <p className="font-semibold">💡 Compatibilidade</p>
-              <p>Funciona com balanças seriais/USB: <strong>Toledo, Filizola, Urano, Balmak</strong> e genéricas que enviam o peso via porta serial.</p>
+              <p>Protocolo <strong>Toledo/Filizola</strong> (pacote STX + 5 dígitos + CR/ETX), em portas seriais/USB.</p>
               <p>Produtos com unidade <strong>"kg"</strong> no cardápio usam a balança automaticamente ao serem selecionados em novos pedidos.</p>
             </div>
 

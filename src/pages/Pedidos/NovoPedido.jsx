@@ -683,24 +683,48 @@ export default function NovoPedido({ tipoInicial = 'delivery', mesa, comanda, on
 
 // ── Modais (lógica inalterada) ────────────────────────────────────────────────
 
+// Quanto tempo uma leitura continua valendo. Passou disso, o numero na tela
+// deixa de ser o peso do que esta no prato — foi o que permitiu cobrar por um
+// peso velho quando o cabo caia no meio da venda.
+const VALIDADE_LEITURA_MS = 3000
+
 function ModalPeso({ produto, onConfirmar, onFechar }) {
-  const [peso, setPeso] = useState(0)
+  const [leitura, setLeitura] = useState(null)   // { peso, em }
   const [manual, setManual] = useState('')
   const [conectado, setConectado] = useState(false)
+  const [erro, setErro] = useState(null)
+  const [agora, setAgora] = useState(() => Date.now())
 
   useEffect(() => {
-    async function init() {
-      if (!isElectron) return
-      const ok = await window.api.balanca.status()
-      setConectado(ok)
-      if (ok) window.api.balanca.onPeso(p => setPeso(p))
-    }
-    init()
-    return () => { if (isElectron) window.api.balanca.offPeso() }
+    if (!isElectron) return
+    let vivo = true
+
+    window.api.balanca.status().then(ok => { if (vivo) setConectado(ok) })
+    window.api.balanca.ultimaLeitura().then(l => { if (vivo && l) setLeitura(l) })
+
+    const offPeso = window.api.balanca.onPeso(l => { setLeitura(l); setErro(null) })
+    const offStatus = window.api.balanca.onStatus(st => {
+      setConectado(st.conectado)
+      if (!st.conectado) { setLeitura(null); setErro(st.erro || 'balança desconectada') }
+    })
+    // No modo sob demanda nada chega sem pedir; no continuo o pedido e inofensivo.
+    window.api.balanca.solicitar().then(r => { if (vivo && !r?.ok) setErro(r?.erro || null) })
+
+    // Releitura do relogio para o "aguardando" aparecer sozinho, sem depender
+    // de um pacote novo chegar (que e justamente o que parou de chegar).
+    const tick = setInterval(() => setAgora(Date.now()), 500)
+    return () => { vivo = false; offPeso(); offStatus(); clearInterval(tick) }
   }, [])
 
-  const pesoFinal = conectado ? peso : (parseFloat(manual) || 0)
+  const recente = leitura != null && (agora - leitura.em) < VALIDADE_LEITURA_MS
+  const pesoFinal = conectado ? (recente ? leitura.peso : 0) : (parseFloat(manual) || 0)
   const subtotal = pesoFinal * produto.preco
+
+  async function pedirLeitura() {
+    const r = await window.api.balanca.solicitar()
+    if (r?.ok) { setLeitura({ peso: r.peso, em: r.em }); setErro(null) }
+    else setErro(r?.erro || 'sem leitura')
+  }
 
   return (
     <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-[70] p-4">
@@ -712,17 +736,37 @@ function ModalPeso({ produto, onConfirmar, onFechar }) {
         <div className="p-6 space-y-5">
           {conectado ? (
             <div className="text-center">
-              <p className="text-xs text-green-600 font-medium mb-2">Leitura da balança em tempo real</p>
+              <p className={`text-xs font-medium mb-2 ${recente ? 'text-green-600' : 'text-amber-600'}`}>
+                {recente ? 'Leitura da balança em tempo real' : 'Aguardando leitura da balança'}
+              </p>
               <div className="bg-gray-950 rounded-xl p-6 font-mono">
-                <span className="text-5xl font-bold text-green-400">{peso.toFixed(3)}</span>
-                <span className="text-2xl text-green-600 ml-2">kg</span>
+                {recente ? (
+                  <>
+                    <span className="text-5xl font-bold text-green-400">{leitura.peso.toFixed(3)}</span>
+                    <span className="text-2xl text-green-600 ml-2">kg</span>
+                  </>
+                ) : (
+                  <span className="text-4xl font-bold text-gray-600">-- . ---</span>
+                )}
               </div>
-              <p className="text-xs text-gray-400 mt-2">Coloque o produto na balança</p>
+              <p className="text-xs text-gray-400 mt-2">
+                {recente
+                  ? 'Coloque o produto na balança'
+                  : 'Peso instável, fora da capacidade ou balança sem resposta.'}
+              </p>
+              {erro && <p className="text-xs text-amber-600 mt-1">{erro}</p>}
+              <button
+                type="button"
+                onClick={pedirLeitura}
+                className="mt-3 text-xs font-medium text-blue-600 hover:text-blue-700 underline"
+              >
+                Ler novamente
+              </button>
             </div>
           ) : (
             <div className="space-y-2">
               <div className="bg-amber-50 border border-amber-200 rounded-lg px-4 py-3 text-sm text-amber-700">
-                ⚠️ Balança não conectada. Configure em <strong>Configurações → Balança</strong> ou digite o peso manualmente.
+                ⚠️ Balança não conectada{erro ? ` (${erro})` : ''}. Configure em <strong>Configurações → Balança</strong> ou digite o peso manualmente.
               </div>
               <label className="block text-sm font-medium text-gray-700">Peso (kg)</label>
               <input

@@ -15,8 +15,12 @@ module.exports = {
     'package.json',
   ],
   asarUnpack: [
+    '**/*.node',
     '**/better-sqlite3/**/*',
     '**/serialport/**/*',
+    // O binding nativo mora em @serialport/bindings-cpp, que o glob acima nao
+    // pega: sem esta linha o modulo fica dentro do asar e nao carrega.
+    '**/@serialport/**/*',
   ],
   win: {
     target: 'nsis',

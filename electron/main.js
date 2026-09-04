@@ -4,6 +4,7 @@ const fs = require('fs')
 const isDev = !app.isPackaged
 const updater = require('./updater')
 const supabaseSync = require('./supabaseSync')
+const { protocoloPermitido } = require('./urlExterna')
 
 let mainWindow
 let estaEmDemo = false
@@ -56,6 +57,21 @@ function createWindow() {
     mainWindow = null
   })
 }
+
+// Duas instancias abrindo o mesmo SQLite geram numero de pedido repetido, duas
+// sessoes de caixa abertas e venda lancada em dobro. A segunda instancia devolve
+// o foco para a que ja esta rodando e sai.
+const instanciaUnica = app.requestSingleInstanceLock()
+if (!instanciaUnica) {
+  console.log('[startup] ja existe uma instancia rodando, encerrando esta')
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.focus()
+    }
+  })
 
 app.whenReady().then(() => {
   // ── Database handlers ────────────────────────────────────────────────────
@@ -147,6 +163,9 @@ app.whenReady().then(() => {
     if (lojaId && mesa.supabase_id) await supabaseSync.sincronizarMesaAtualizada(lojaId, mesa)
     return mesa
   })
+  // Fechamento de conta de mesa: caixa + comanda + pedido numa transacao so.
+  ipcMain.handle('mesas:fecharConta', (_, dados) => db.mesas.fecharConta(dados))
+
   ipcMain.handle('mesas:deletar', async (_, id) => {
     const resultado = db.mesas.deletar(id)
     const lojaId = db.config.get()?.supabase_loja_id
@@ -292,8 +311,16 @@ app.whenReady().then(() => {
     return 'file:///' + dest.replace(/\\/g, '/')
   })
 
-  // Abre URL no navegador padrão do sistema
-  ipcMain.handle('shell:openExternal', (_, url) => shell.openExternal(url))
+  // Abre URL no navegador padrão do sistema. So os quatro protocolos que o app
+  // usa — ver electron/urlExterna.js.
+  ipcMain.handle('shell:openExternal', (_, url) => {
+    if (!protocoloPermitido(url)) {
+      console.warn('[shell] openExternal recusado, protocolo nao permitido:', url)
+      return { sucesso: false, erro: 'Protocolo de link não permitido' }
+    }
+    shell.openExternal(url)
+    return { sucesso: true }
+  })
 
   // ── Supabase / App Garçom ─────────────────────────────────────────────────
   ipcMain.handle('supabase:statusConexao', () => supabaseSync.verificarConexao())
@@ -351,22 +378,27 @@ app.whenReady().then(() => {
   // ── Balança serial ────────────────────────────────────────────────────────
   const balanca = require('./balanca')
 
+  function enviarAoRenderer(canal, payload) {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(canal, payload)
+  }
+
+  // Assinado uma vez so: o renderer pode montar e desmontar o modal a vontade
+  // sem que a conexao com a balanca seja reaberta.
+  balanca.aoPeso(leitura => enviarAoRenderer('balanca:peso', leitura))
+  balanca.aoStatus(status => enviarAoRenderer('balanca:status', status))
+
   ipcMain.handle('balanca:listarPortas', () => balanca.listarPortas())
-
-  ipcMain.handle('balanca:conectar', (_, porta, baud) => {
-    return balanca.conectar(porta, baud, (peso) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('balanca:peso', peso)
-      }
-    })
-  })
-
-  ipcMain.handle('balanca:desconectar', () => {
-    balanca.desconectar()
-    return true
-  })
-
+  ipcMain.handle('balanca:conectar', (_, opts) => balanca.conectar(opts))
+  ipcMain.handle('balanca:desconectar', () => { balanca.desconectar(); return true })
   ipcMain.handle('balanca:status', () => balanca.estaConectado())
+  ipcMain.handle('balanca:solicitar', () => balanca.solicitarPeso())
+  ipcMain.handle('balanca:ultimaLeitura', () => balanca.ultimaLeitura())
+
+  // Diagnostico: captura crua para o cliente mandar o que a balanca dele emite.
+  balanca.aoDiagnostico(d => enviarAoRenderer('balanca:diagnostico', d))
+  ipcMain.handle('balanca:diagIniciar', () => balanca.iniciarDiagnostico())
+  ipcMain.handle('balanca:diagParar', () => balanca.pararDiagnostico())
+  ipcMain.handle('balanca:diagAtivo', () => balanca.diagnosticoAtivo())
 
   // Update handlers
   updater.registrarHandlers()
@@ -374,6 +406,18 @@ app.whenReady().then(() => {
   console.log('handlers registered')
 
   createWindow()
+
+  // Conecta a balanca no boot. Antes so o botao das Configuracoes conectava, o
+  // que obrigava o operador a repetir isso toda vez que abria o PDV.
+  const cfgBalanca = db.config.get()
+  if (cfgBalanca?.balanca_porta) {
+    const r = balanca.conectar({
+      porta: cfgBalanca.balanca_porta,
+      baud: cfgBalanca.balanca_baud,
+      modo: cfgBalanca.balanca_modo,
+    })
+    if (!r.ok) console.error('[startup] balanca nao conectou:', r.erro)
+  }
 
   // Inicia Realtime do app do garcom
   const realtimeCfg = db.config.get()
@@ -394,6 +438,8 @@ app.whenReady().then(() => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
+
+} // fim do else de instanciaUnica
 
 app.on('before-quit', () => {
   // Wipe demo data so the next launch starts fresh with the activation screen

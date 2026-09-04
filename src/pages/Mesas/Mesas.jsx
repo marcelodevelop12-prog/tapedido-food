@@ -32,6 +32,7 @@ export default function Mesas() {
   const [novasMesas, setNovasMesas] = useState({ quantidade: 1, capacidade: 4 })
   const [carregando, setCarregando] = useState(true)
   const [mostrarPagamento, setMostrarPagamento] = useState(false)
+  const [fechandoConta, setFechandoConta] = useState(false)
   const [mesaParaExcluir, setMesaParaExcluir] = useState(null)
   const [excluindo, setExcluindo] = useState(false)
 
@@ -121,108 +122,104 @@ export default function Mesas() {
   async function fecharConta(mesa, formaPagamento, total) {
     const mesaId = mesa.id
     const comanda = comandaAtiva || comandas.find(c => c.mesa_id === mesaId)
+    const nomeMesa = mesa.nome || `Mesa ${mesa.numero}`
 
-    // ── Atualiza UI imediatamente (antes de qualquer await) ──────────────────
-    // Isso impede cliques duplos: o modal some e a mesa fica verde no mesmo render
-    // antes de qualquer chamada de rede ser iniciada.
+    // refExterna trava a duplicidade no backend (clique duplo e eco do
+    // realtime). Usa o id do Supabase quando conhecido, que e a mesma chave
+    // que supabaseSync usa ao lancar a venda vinda do app do garcom.
+    const refExterna = supabaseComandaId
+      ? `comanda:${supabaseComandaId}`
+      : (comanda ? `comanda-local:${comanda.id}` : undefined)
+
+    const itensDaConta = itensSupabase.length > 0 ? itensSupabase : (comanda?.itens || [])
+
+    if (fechandoConta) return
+    setFechandoConta(true)
+
+    let resultado
+    try {
+      // Uma chamada so: caixa, comanda e pedido commitam juntos ou nada
+      // acontece. Antes eram tres IPCs soltos, e uma queda entre o primeiro e o
+      // terceiro deixava dinheiro no caixa sem pedido no historico.
+      resultado = await api.mesas.fecharConta({
+        mesaId,
+        comandaId: comanda?.id ?? null,
+        total,
+        formaPagamento,
+        nomeMesa,
+        refExterna,
+        itens: itensDaConta.map(i => ({
+          // Sem o id do produto a venda entra no historico mas nao baixa
+          // estoque nem entra no relatorio de lucro. Vem inteiro quando a
+          // comanda e local e como UUID do Supabase quando quem lancou foi o
+          // garcom; `pedidos.criar` traduz os dois.
+          menuItemId: i.menu_item_id ?? i.menuItemId ?? null,
+          nomeItem: i.nome_item ?? i.nomeItem,
+          quantidade: i.quantidade,
+          precoUnitario: i.preco_unitario ?? i.precoUnitario,
+          subtotal: i.subtotal ?? ((i.preco_unitario ?? i.precoUnitario) * i.quantidade),
+        })),
+      })
+    } catch (err) {
+      console.error('[fecharConta] transacao falhou:', err)
+      resultado = { erro: 'Falha ao fechar a conta. Nada foi registrado.' }
+    } finally {
+      setFechandoConta(false)
+    }
+
+    // A mesa so sai da tela depois que o banco confirmou. Enquanto der erro ela
+    // continua ocupada — antes a UI limpava tudo antes das chamadas e a mesa
+    // ficava verde mesmo com a venda inteira falhando.
+    if (resultado?.erro || !resultado?.sucesso) {
+      toast.error(resultado?.erro || 'Não foi possível fechar a conta')
+      return
+    }
+
     setMostrarPagamento(false)
     setMesaSelecionada(null)
     setComandaAtiva(null)
     setMesas(prev => prev.map(m => m.id === mesaId ? { ...m, status: 'livre' } : m))
     if (comanda) setComandas(prev => prev.filter(c => c.id !== comanda.id))
 
-    // ── Operações de backend (assíncronas) ───────────────────────────────────
-    try {
-      // refExterna trava a duplicidade no backend (clique duplo e eco do
-      // realtime). Usa o id do Supabase quando conhecido, que e a mesma chave
-      // que supabaseSync usa ao lancar a venda vinda do app do garcom.
-      const refExterna = supabaseComandaId
-        ? `comanda:${supabaseComandaId}`
-        : (comanda ? `comanda-local:${comanda.id}` : undefined)
+    if (resultado.duplicada) toast('Esta conta já havia sido fechada')
+    else if (resultado.aviso) toast.error(resultado.aviso)
+    else toast.success('Conta fechada!')
 
-      await api.caixa.registrarVenda({
-        valor: total,
-        formaPagamento,
-        descricao: mesa.nome || `Mesa ${mesa.numero}`,
-        refExterna,
-      })
-    } catch {
-      toast.error('Erro ao registrar no caixa')
-    }
-
-    try {
-      if (comanda) {
-        // Mesa aberta pelo PDV: fecha no SQLite (db.js sincroniza com Supabase internamente)
-        await api.comandas.fechar(comanda.id)
-      } else if (supabaseComandaId) {
-        // Mesa aberta pelo garçom: não existe comanda local — fecha direto no Supabase
-        console.log('[fecharConta] sem comanda local, fechando pelo supabaseComandaId:', supabaseComandaId)
+    // Mesa aberta pelo garcom: o fechamento local nao mexe no Supabase, entao a
+    // comanda de la precisa ser fechada aqui.
+    if (!comanda && supabaseComandaId) {
+      try {
         await supabase.from('comandas')
           .update({ status: 'fechada', fechado_em: new Date().toISOString() })
           .eq('id', supabaseComandaId)
-        const mesaAtualState = mesas.find(m => m.id === mesaId)
-        if (mesaAtualState?.supabase_id) {
-          await supabase.from('mesas')
-            .update({ status: 'livre' })
-            .eq('id', mesaAtualState.supabase_id)
+        if (mesa.supabase_id) {
+          await supabase.from('mesas').update({ status: 'livre' }).eq('id', mesa.supabase_id)
         }
+      } catch (err) {
+        console.error('[fecharConta] falha ao fechar comanda no Supabase:', err)
+        toast.error('Conta fechada no PDV, mas o app do garçom pode continuar mostrando a mesa ocupada')
       }
-      toast.success('Conta fechada!')
-    } catch {
-      toast.error('Conta registrada no caixa, mas erro ao fechar comanda')
-    }
-
-    // Registra o fechamento de mesa como pedido para aparecer na pagina de Pedidos
-    try {
-      const itensParaPedido = itensSupabase.length > 0 ? itensSupabase : (comanda?.itens || [])
-      await api.pedidos.criar({
-        tipoEntrega: 'mesa',
-        nomeCliente: mesa.nome || `Mesa ${mesa.numero}`,
-        formaPagamento,
-        subtotal: total,
-        total,
-        status: 'entregue',
-        mesa: mesa.nome || `Mesa ${mesa.numero}`,
-        itens: itensParaPedido.map(i => ({
-          // Sem o id do produto a venda entra no historico mas nao baixa
-          // estoque nem entra no relatorio de lucro. Vem inteiro quando a
-          // comanda e local e como UUID do Supabase quando quem lancou foi o
-          // garcom; `pedidos.criar` traduz os dois.
-          menuItemId: i.menu_item_id ?? i.menuItemId ?? null,
-          nomeItem: i.nome_item,
-          quantidade: i.quantidade,
-          precoUnitario: i.preco_unitario,
-          subtotal: i.subtotal ?? (i.preco_unitario * i.quantidade),
-        })),
-      })
-    } catch (err) {
-      // O caixa ja foi registrado, entao a venda nao se perde — mas sem esta
-      // linha o pedido some dos relatorios. Falha silenciosa aqui foi o bug que
-      // escondeu todas as vendas de salao.
-      console.error('[fecharConta] falha ao registrar pedido da mesa:', err)
-      toast.error('Venda no caixa OK, mas não entrou no histórico de pedidos')
     }
 
     // Ticket de cozinha que o garcom deixou aberto nessa mesa (ex: marcou
     // "Pronto" mas ninguem clicou "Entregar") nao pode ficar preso na esteira
     // depois que a mesa ja pagou e foi embora.
-    api.pedidosCozinha.resolverPorMesa(mesa.nome || `Mesa ${mesa.numero}`).catch(() => {})
+    api.pedidosCozinha.resolverPorMesa(nomeMesa).catch(() => {})
 
     // Impressao automatica ao fechar conta
     try {
       const cfg = await api.config.get()
       if (cfg?.impressao_automatica) {
-        const itensParaImprimir = itensSupabase.length > 0 ? itensSupabase : (comanda?.itens || [])
         api.impressao.recibo({
           tipo: 'mesa',
-          mesa: mesa.nome || `Mesa ${mesa.numero}`,
+          mesa: nomeMesa,
           formaPagamento,
           total,
-          itens: itensParaImprimir.map(i => ({
-            nome_item: i.nome_item,
+          itens: itensDaConta.map(i => ({
+            nome_item: i.nome_item ?? i.nomeItem,
             quantidade: i.quantidade,
-            preco_unitario: i.preco_unitario,
-            subtotal: i.subtotal ?? (i.preco_unitario * i.quantidade),
+            preco_unitario: i.preco_unitario ?? i.precoUnitario,
+            subtotal: i.subtotal ?? ((i.preco_unitario ?? i.precoUnitario) * i.quantidade),
           })),
         }).catch(() => {})
       }

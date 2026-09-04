@@ -108,6 +108,7 @@ db.exec(`
     impressora_porta INTEGER,
     balanca_porta TEXT,
     balanca_baud INTEGER DEFAULT 9600,
+    balanca_modo TEXT DEFAULT 'continuo',
     aceitar_dinheiro INTEGER DEFAULT 1,
     aceitar_pix INTEGER DEFAULT 1,
     aceitar_debito INTEGER DEFAULT 1,
@@ -363,6 +364,9 @@ try { db.exec(`ALTER TABLE configuracoes ADD COLUMN impressao_automatica INTEGER
 // ref_externa identifica a origem da venda (ex.: 'comanda:<uuid>', 'pedido:<id>')
 // para que a mesma venda nunca seja lancada duas vezes no caixa.
 try { db.exec(`ALTER TABLE caixa_movimentacoes ADD COLUMN ref_externa TEXT`) } catch {}
+// A limpeza das duplicatas e a criacao do indice unico ficam mais abaixo, logo
+// depois de normalizarFormaPagamento — a limpeza precisa dela para saber qual
+// coluna de total corrigir, e `const` nao sobe (TDZ).
 try {
   db.exec(`CREATE TABLE IF NOT EXISTS sync_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -413,6 +417,9 @@ try { db.exec(`ALTER TABLE pedidos ADD COLUMN status_alterado_em TEXT`) } catch 
 // Sem impressora_tipo o codigo teria que adivinhar USB ou rede pelo
 // preenchimento do IP.
 try { db.exec(`ALTER TABLE configuracoes ADD COLUMN impressora_tipo TEXT DEFAULT 'usb'`) } catch {}
+// 'continuo' (balanca envia sozinha) ou 'enq' (so responde apos ENQ do PC).
+// Qual dos dois vale depende do parametro C14 gravado na balanca.
+try { db.exec(`ALTER TABLE configuracoes ADD COLUMN balanca_modo TEXT DEFAULT 'continuo'`) } catch {}
 try { db.exec(`ALTER TABLE configuracoes ADD COLUMN impressora_copias INTEGER DEFAULT 1`) } catch {}
 
 // Indice parcial: a maioria dos produtos de restaurante nao tem codigo de
@@ -510,6 +517,14 @@ const agora = () => new Date().toISOString()
 // grava forma_pagamento livre e chega aqui pelo realtime; sem o mapa, variantes
 // como "cartao de credito" caiam no caminho "desconhecida" e o valor ficava fora
 // do total da sessao.
+// Valor de dinheiro que precisa ser positivo. Sangria negativa somava um valor
+// negativo em total_sangria — que e subtraido no fechamento — e o caixa fechava
+// inflado, sem nenhum aviso.
+function valorPositivo(valor) {
+  const n = Number(valor)
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
 const APELIDOS_PAGAMENTO = {
   dinheiro: 'dinheiro', especie: 'dinheiro', money: 'dinheiro', cash: 'dinheiro',
   pix: 'pix',
@@ -526,6 +541,113 @@ function normalizarFormaPagamento(valor) {
     .toLowerCase()
     .replace(/\s+/g, ' ')
   return APELIDOS_PAGAMENTO[base] || base
+}
+
+// ── Migration: ref_externa duplicada ────────────────────────────────────────
+// Roda sozinha em toda inicializacao, antes de qualquer tela abrir. Nao depende
+// de ninguem rodar script: a loja atualiza o app e o banco fica consistente.
+//
+// Contexto: ate a 1.3.x o dedupe de venda era um SELECT antes do INSERT, fora da
+// transacao. Duas instancias do PDV, ou o eco do realtime do app do garcom,
+// atravessavam os dois e a mesma venda entrava duas vezes. O indice unico impede
+// que aconteca de novo, mas so pode ser criado num banco que ja esteja limpo.
+db.exec(`CREATE TABLE IF NOT EXISTS migration_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  migracao TEXT NOT NULL,
+  ref_externa TEXT,
+  id_removido INTEGER,
+  id_mantido INTEGER,
+  sessao_id INTEGER,
+  tipo TEXT,
+  forma_pagamento TEXT,
+  valor REAL,
+  coluna_ajustada TEXT,
+  criado_em_original TEXT,
+  executado_em TEXT NOT NULL
+)`)
+
+const COLUNA_POR_FORMA = {
+  dinheiro: 'total_dinheiro', pix: 'total_pix',
+  debito: 'total_debito', credito: 'total_credito',
+}
+
+/**
+ * Apaga as movimentacoes repetidas por `ref_externa`, mantendo a primeira.
+ *
+ * Mantem a de MENOR id, nao a de menor `criado_em`: o id e atribuido pelo SQLite
+ * na ordem real de gravacao, enquanto `criado_em` vem do relogio da maquina, que
+ * pode andar para tras e empatar no mesmo segundo.
+ *
+ * Cada linha apagada tambem e descontada do total da sessao. Os dois unicos
+ * caminhos que inserem em caixa_movimentacoes somam no total da sessao na mesma
+ * transacao, entao a duplicata contou duas vezes tambem no fechamento — apagar a
+ * linha sem descontar deixaria o caixa mais errado do que antes. Forma de
+ * pagamento que nao cai em nenhuma das quatro colunas nunca somou em total
+ * nenhum; nesse caso nao ha o que descontar.
+ */
+function limparRefExternaDuplicada() {
+  const grupos = db.prepare(`
+    SELECT ref_externa, MIN(id) AS manter, COUNT(*) AS qtd
+    FROM caixa_movimentacoes
+    WHERE ref_externa IS NOT NULL
+    GROUP BY ref_externa
+    HAVING COUNT(*) > 1
+  `).all()
+
+  if (grupos.length === 0) return { grupos: 0, removidas: 0 }
+
+  const quando = agora()
+  const limpar = db.transaction(() => {
+    let removidas = 0
+
+    for (const grupo of grupos) {
+      const repetidas = db.prepare(`
+        SELECT * FROM caixa_movimentacoes WHERE ref_externa = ? AND id <> ? ORDER BY id
+      `).all(grupo.ref_externa, grupo.manter)
+
+      for (const linha of repetidas) {
+        const coluna = COLUNA_POR_FORMA[normalizarFormaPagamento(linha.forma_pagamento)] || null
+
+        if (coluna && linha.sessao_id) {
+          // MAX(0, ...) porque um total negativo seria pior do que um total
+          // alto: viraria dinheiro inventado no fechamento seguinte.
+          db.prepare(
+            `UPDATE caixa_sessoes SET ${coluna} = MAX(0, ${coluna} - ?) WHERE id = ?`
+          ).run(linha.valor, linha.sessao_id)
+        }
+
+        db.prepare(`
+          INSERT INTO migration_log (migracao, ref_externa, id_removido, id_mantido, sessao_id,
+            tipo, forma_pagamento, valor, coluna_ajustada, criado_em_original, executado_em)
+          VALUES ('ref_externa_duplicada', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(grupo.ref_externa, linha.id, grupo.manter, linha.sessao_id, linha.tipo,
+          linha.forma_pagamento, linha.valor, coluna, linha.criado_em, quando)
+
+        db.prepare('DELETE FROM caixa_movimentacoes WHERE id = ?').run(linha.id)
+        removidas++
+      }
+    }
+
+    return { grupos: grupos.length, removidas }
+  })
+
+  const resultado = limpar.immediate()
+  console.warn(
+    `[db] limpeza de ref_externa duplicada: ${resultado.removidas} linha(s) removida(s) ` +
+    `em ${resultado.grupos} grupo(s). Historico em migration_log.`
+  )
+  return resultado
+}
+
+limparRefExternaDuplicada()
+
+// Agora que nao ha duplicata, o indice pega. Parcial: quem nao tem origem
+// externa (sangria, suprimento, venda de balcao) grava NULL e nao colide.
+try {
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_caixa_mov_ref
+           ON caixa_movimentacoes (ref_externa) WHERE ref_externa IS NOT NULL`)
+} catch (e) {
+  console.error('[db] idx_caixa_mov_ref nao criado:', e.message)
 }
 
 function getMachineId() {
@@ -752,6 +874,51 @@ function registrarClienteDoPedido({ telefone, nome, bairro, logradouro }) {
   }
 }
 
+// Sangria e suprimento sao a mesma operacao com sinal contabil diferente. O
+// INSERT e o UPDATE do total precisam ser uma coisa so: soltos, uma falha entre
+// os dois deixava a movimentacao gravada e o total da sessao sem ela.
+function lancarAjusteCaixa(tipo, coluna, dados, descricaoPadrao) {
+  const valor = valorPositivo(dados?.valor)
+  if (valor === null) return { erro: `O valor da ${tipo} precisa ser um numero positivo` }
+
+  const sessao = db.prepare("SELECT * FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get()
+  if (!sessao) return { erro: 'Nenhum caixa aberto' }
+
+  const lancar = db.transaction(() => {
+    db.prepare(`
+      INSERT INTO caixa_movimentacoes (sessao_id, tipo, forma_pagamento, valor, descricao, criado_em)
+      VALUES (?, ?, 'dinheiro', ?, ?, ?)
+    `).run(sessao.id, tipo, valor, dados.descricao || descricaoPadrao, agora())
+    db.prepare(`UPDATE caixa_sessoes SET ${coluna} = ${coluna} + ? WHERE id = ?`).run(valor, sessao.id)
+  })
+  lancar.immediate()
+  return { sucesso: true }
+}
+
+// Parte local do fechamento de comanda: comanda fechada e mesa liberada juntas.
+// Separada do sync com o Supabase de proposito — rede nao pode acontecer dentro
+// de uma transacao do SQLite, e o sync so faz sentido depois do commit.
+function fecharComandaLocal(comandaId) {
+  db.prepare("UPDATE comandas SET status = 'fechada', fechado_em = ? WHERE id = ?").run(agora(), comandaId)
+}
+
+function liberarMesa(mesaId) {
+  db.prepare("UPDATE mesas SET status = 'livre' WHERE id = ?").run(mesaId)
+}
+
+// Espelha o fechamento no Supabase. Chamada sempre DEPOIS do commit: falha de
+// rede aqui nao pode desfazer uma venda ja registrada no caixa.
+function sincronizarFechamentoComanda(mesaId) {
+  const mesa = db.prepare('SELECT supabase_id FROM mesas WHERE id = ?').get(mesaId)
+  if (!mesa?.supabase_id) {
+    console.warn('[db] mesa sem supabase_id — sync com Supabase ignorado')
+    return
+  }
+  supabaseSync.fecharComandaSupabase(mesa.supabase_id)
+    .then(() => console.log('[db] fecharComandaSupabase concluido'))
+    .catch(e => console.error('[db] fecharComandaSupabase falhou:', e.message))
+}
+
 // ── Módulos ────────────────────────────────────────────────────────────────
 const dbModule = {
   // ── Backup ───────────────────────────────────────────────────────────────
@@ -858,32 +1025,15 @@ const dbModule = {
         return
       }
 
-      // ── Fallback: consulta direta a tabela ──────────────────────────────
-      try {
-        const { data, error } = await supabase
-          .from('licencas')
-          .select('status')
-          .eq('chave', row.chave)
-          .maybeSingle()
-
-        // Sem internet / Supabase inacessível — não bloqueia
-        if (error || !data) return
-
-        db.prepare('UPDATE licenca SET ultima_verificacao = ? WHERE id = ?').run(agora(), row.id)
-
-        if (data.status === 'revogada') {
-          if (!row.revogada_em) {
-            db.prepare('UPDATE licenca SET revogada_em = ? WHERE id = ?').run(agora(), row.id)
-          }
-        } else {
-          // Licença reativada — limpa marcador de revogação
-          if (row.revogada_em) {
-            db.prepare('UPDATE licenca SET revogada_em = NULL WHERE id = ?').run(row.id)
-          }
-        }
-      } catch {
-        // Erro de rede — ignora, nunca bloqueia sem confirmação
-      }
+      // Edge Function indisponivel (rede caida ou funcao fora do ar): nao da
+      // para confirmar nada, e nao se bloqueia sem confirmacao. A licenca segue
+      // valendo pelo que esta gravado localmente ate a proxima verificacao.
+      //
+      // Nao existe mais fallback consultando a tabela `licencas` direto: ele
+      // rodava com a chave anon que vai dentro do binario, e o GRANT que o
+      // sustentava permitia listar as chaves nao vendidas e ativar qualquer uma
+      // de graca.
+      console.log('[licenca] verificacao adiada: servidor de licencas indisponivel')
     },
 
     // Troca a licença por um JWT com a claim `loja_id` (ver
@@ -959,63 +1109,15 @@ const dbModule = {
         return { sucesso: true, nomeCliente: viaEdge.nomeCliente }
       }
 
-      // ── Fallback: consulta direta a tabela (versoes antigas do servidor) ──
-      try {
-        console.log('[licenca:ativar] edge indisponivel, usando consulta direta. variantes:', variantes)
-
-        // Colunas explícitas, não `*`: o endurecimento de `licencas` tirou
-        // `email_cliente`/`telefone` do GRANT de anon, e `loja_id` nunca esteve
-        // nele. Com `*` o Postgres nega a consulta inteira (42501) e este
-        // fallback — que existe justamente para quando a Edge Function cai —
-        // deixaria de ativar qualquer licença.
-        const { data, error, status, statusText } = await supabase
-          .from('licencas')
-          .select('id, chave, status, machine_id, nome_cliente, ativada_em, produto')
-          .or(variantes.map((v) => `chave.eq.${v}`).join(','))
-          .limit(1)
-
-        console.log('[licenca:ativar] resposta Supabase — status:', status, statusText)
-        console.log('[licenca:ativar] data:', JSON.stringify(data))
-        console.log('[licenca:ativar] error:', JSON.stringify(error))
-
-        if (error) {
-          return { sucesso: false, erro: `Erro Supabase: ${error.message} (${error.code})` }
-        }
-
-        const registro = data?.[0]
-
-        if (!registro) {
-          return { sucesso: false, erro: 'Chave de licença não encontrada' }
-        }
-
-        if (registro.status === 'revogada') {
-          return { sucesso: false, erro: 'Esta licença foi revogada' }
-        }
-
-        if (registro.status === 'usada' && registro.machine_id !== machineId) {
-          return { sucesso: false, erro: 'Esta licença já está ativada em outro computador' }
-        }
-
-        await supabase
-          .from('licencas')
-          .update({ status: 'usada', machine_id: machineId, ativada_em: agora() })
-          .eq('id', registro.id)
-
-        // Salva a chave exatamente como está no Supabase — verificarPeriodicamente()
-        // consulta por igualdade exata usando este valor.
-        gravarLicencaLocal({
-          chaveCanonica: registro.chave,
-          machineId,
-          // `email_cliente` não é mais legível por anon (PII fora do GRANT).
-          email: '',
-          nomeCliente: registro.nome_cliente,
-        })
-        criarLojaEmBackground(registro.nome_cliente)
-
-        return { sucesso: true, nomeCliente: registro.nome_cliente }
-      } catch (err) {
-        console.log('[licenca:ativar] exceção:', err)
-        return { sucesso: false, erro: 'Erro de conexão. Verifique sua internet.' }
+      // Sem Edge Function nao ha ativacao. O fallback que consultava e escrevia
+      // na tabela `licencas` com a chave anon foi removido: era ele que exigia
+      // manter o GRANT aberto para anon, e com esse GRANT qualquer um extraia a
+      // chave do instalador, listava o estoque de licencas nao vendidas e
+      // ativava uma para a propria maquina.
+      console.warn('[licenca:ativar] Edge Function indisponivel')
+      return {
+        sucesso: false,
+        erro: 'Não foi possível falar com o servidor de licenças. Verifique sua internet e tente novamente em alguns minutos.',
       }
     },
 
@@ -1283,6 +1385,59 @@ const dbModule = {
       db.prepare(`UPDATE mesas SET ${cols} WHERE id = ?`).run(...Object.values(rest), id)
       return db.prepare('SELECT * FROM mesas WHERE id = ?').get(id)
     },
+    // Caminho unico do fechamento de conta de mesa. Antes eram tres chamadas
+    // soltas do renderer (caixa, comanda, pedido): uma queda entre a primeira e a
+    // terceira deixava dinheiro no caixa sem pedido — a venda sumia do historico
+    // e dos relatorios. Agora os tres passos commitam juntos ou nenhum acontece.
+    fecharConta(dados) {
+      const total = Number(dados.total)
+      if (!Number.isFinite(total) || total < 0) {
+        return { erro: 'O total da conta nao pode ser negativo' }
+      }
+
+      const sessao = db.prepare("SELECT * FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get()
+      if (!sessao) return { erro: 'Nenhum caixa aberto' }
+
+      const nomeMesa = dados.nomeMesa || `Mesa ${dados.mesaId}`
+
+      const fechar = db.transaction(() => {
+        const venda = dbModule.caixa.lancarVenda('venda', {
+          valor: total,
+          formaPagamento: dados.formaPagamento,
+          descricao: nomeMesa,
+          refExterna: dados.refExterna,
+        })
+        // lancarVenda devolve erro em vez de lancar; dentro da transacao isso
+        // precisa virar excecao, senao o resto commitaria sem a venda.
+        if (venda.erro) throw new Error(venda.erro)
+        // Fechamento repetido (clique duplo, eco do realtime): a primeira
+        // chamada ja fez tudo, nao ha o que refazer.
+        if (venda.duplicada) return { duplicada: true }
+
+        if (dados.comandaId) fecharComandaLocal(dados.comandaId)
+        liberarMesa(dados.mesaId)
+
+        const pedido = dbModule.pedidos.criar({
+          tipoEntrega: 'mesa',
+          nomeCliente: nomeMesa,
+          mesa: nomeMesa,
+          formaPagamento: dados.formaPagamento,
+          subtotal: total,
+          total,
+          status: 'entregue',
+          itens: dados.itens || [],
+        })
+
+        return { pedido, aviso: venda.aviso }
+      })
+
+      const resultado = fechar.immediate()
+
+      // Rede so depois do commit.
+      if (dados.comandaId) sincronizarFechamentoComanda(dados.mesaId)
+
+      return { sucesso: true, ...resultado }
+    },
     deletar(id) {
       const mesa = db.prepare('SELECT * FROM mesas WHERE id = ?').get(id)
       db.prepare('DELETE FROM mesas WHERE id = ?').run(id)
@@ -1307,17 +1462,12 @@ const dbModule = {
     fechar(id) {
       const comanda = db.prepare('SELECT * FROM comandas WHERE id = ?').get(id)
       if (!comanda) return { erro: 'Comanda não encontrada' }
-      db.prepare("UPDATE comandas SET status = 'fechada', fechado_em = ? WHERE id = ?").run(agora(), id)
-      db.prepare("UPDATE mesas SET status = 'livre' WHERE id = ?").run(comanda.mesa_id)
-      const mesa = db.prepare('SELECT supabase_id FROM mesas WHERE id = ?').get(comanda.mesa_id)
-      console.log('[db] comandas.fechar: mesa_id=%s supabase_id=%s', comanda.mesa_id, mesa?.supabase_id)
-      if (mesa?.supabase_id) {
-        supabaseSync.fecharComandaSupabase(mesa.supabase_id)
-          .then(() => console.log('[db] fecharComandaSupabase concluído'))
-          .catch(e => console.error('[db] fecharComandaSupabase falhou:', e.message))
-      } else {
-        console.warn('[db] mesa sem supabase_id — sync com Supabase ignorado')
-      }
+      const fechar = db.transaction(() => {
+        fecharComandaLocal(id)
+        liberarMesa(comanda.mesa_id)
+      })
+      fechar.immediate()
+      sincronizarFechamentoComanda(comanda.mesa_id)
       return { sucesso: true }
     },
     getByMesa(mesaId) {
@@ -1491,7 +1641,7 @@ const dbModule = {
         return pedidoId
       })
 
-      const pedidoId = inserir()
+      const pedidoId = inserir.immediate()
       return db.prepare('SELECT * FROM pedidos WHERE id = ?').get(pedidoId)
     },
     atualizar(dados) {
@@ -1698,14 +1848,25 @@ const dbModule = {
       `).all(limite.toISOString())
     },
     abrir(dados) {
-      const existente = db.prepare("SELECT * FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get()
-      // Ja havia caixa aberto: o valorInicial informado e descartado. Sinaliza
-      // em vez de fingir que a abertura aconteceu com o valor pedido.
-      if (existente) return { ...existente, jaEstavaAberto: true }
-      const result = db.prepare(`
-        INSERT INTO caixa_sessoes (aberto_em, valor_inicial, status, aberto_por) VALUES (?, ?, 'aberto', ?)
-      `).run(agora(), dados.valorInicial || 0, dados.responsavel || null)
-      return db.prepare('SELECT * FROM caixa_sessoes WHERE id = ?').get(result.lastInsertRowid)
+      const inicial = Number(dados.valorInicial || 0)
+      if (!Number.isFinite(inicial) || inicial < 0) {
+        return { erro: 'O valor inicial do caixa nao pode ser negativo' }
+      }
+
+      // Checagem e insercao na mesma transacao: sem isso, duas instancias do app
+      // abrindo o caixa ao mesmo tempo criavam duas sessoes abertas, e metade
+      // das vendas do dia ia parar em cada uma.
+      const abrirSessao = db.transaction(() => {
+        const existente = db.prepare("SELECT * FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get()
+        // Ja havia caixa aberto: o valorInicial informado e descartado. Sinaliza
+        // em vez de fingir que a abertura aconteceu com o valor pedido.
+        if (existente) return { ...existente, jaEstavaAberto: true }
+        const result = db.prepare(`
+          INSERT INTO caixa_sessoes (aberto_em, valor_inicial, status, aberto_por) VALUES (?, ?, 'aberto', ?)
+        `).run(agora(), inicial, dados.responsavel || null)
+        return db.prepare('SELECT * FROM caixa_sessoes WHERE id = ?').get(result.lastInsertRowid)
+      })
+      return abrirSessao.immediate()
     },
     fechar(dados) {
       const sessao = db.prepare("SELECT * FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get()
@@ -1717,24 +1878,10 @@ const dbModule = {
       return db.prepare('SELECT * FROM caixa_sessoes WHERE id = ?').get(sessao.id)
     },
     sangria(dados) {
-      const sessao = db.prepare("SELECT * FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get()
-      if (!sessao) return { erro: 'Nenhum caixa aberto' }
-      db.prepare(`
-        INSERT INTO caixa_movimentacoes (sessao_id, tipo, forma_pagamento, valor, descricao, criado_em)
-        VALUES (?, 'sangria', 'dinheiro', ?, ?, ?)
-      `).run(sessao.id, dados.valor, dados.descricao || 'Sangria de caixa', agora())
-      db.prepare('UPDATE caixa_sessoes SET total_sangria = total_sangria + ? WHERE id = ?').run(dados.valor, sessao.id)
-      return { sucesso: true }
+      return lancarAjusteCaixa('sangria', 'total_sangria', dados, 'Sangria de caixa')
     },
     suprimento(dados) {
-      const sessao = db.prepare("SELECT * FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get()
-      if (!sessao) return { erro: 'Nenhum caixa aberto' }
-      db.prepare(`
-        INSERT INTO caixa_movimentacoes (sessao_id, tipo, forma_pagamento, valor, descricao, criado_em)
-        VALUES (?, 'suprimento', 'dinheiro', ?, ?, ?)
-      `).run(sessao.id, dados.valor, dados.descricao || 'Suprimento de caixa', agora())
-      db.prepare('UPDATE caixa_sessoes SET total_suprimento = total_suprimento + ? WHERE id = ?').run(dados.valor, sessao.id)
-      return { sucesso: true }
+      return lancarAjusteCaixa('suprimento', 'total_suprimento', dados, 'Suprimento de caixa')
     },
     // Caminho unico de lancamento de venda. `refExterna` e opcional: quando
     // informada, a mesma venda nunca e lancada duas vezes (protege contra o
@@ -1742,16 +1889,6 @@ const dbModule = {
     lancarVenda(tipo, dados) {
       const sessao = db.prepare("SELECT * FROM caixa_sessoes WHERE status = 'aberto' LIMIT 1").get()
       if (!sessao) return { erro: 'Nenhum caixa aberto' }
-
-      if (dados.refExterna) {
-        const existente = db
-          .prepare('SELECT id FROM caixa_movimentacoes WHERE ref_externa = ? LIMIT 1')
-          .get(dados.refExterna)
-        if (existente) {
-          console.log('[caixa] venda ja lancada, ignorando duplicata:', dados.refExterna)
-          return { sucesso: true, duplicada: true }
-        }
-      }
 
       const forma = normalizarFormaPagamento(dados.formaPagamento) || 'dinheiro'
       const colMap = { dinheiro: 'total_dinheiro', pix: 'total_pix', debito: 'total_debito', credito: 'total_credito' }
@@ -1766,7 +1903,17 @@ const dbModule = {
           `O valor foi registrado na movimentação, mas não entra no total da sessão.`
       if (aviso) console.warn('[caixa]', aviso)
 
+      // Check e insercao na mesma transacao. Fora dela, duas instancias do app
+      // passavam as duas pelo SELECT antes de qualquer INSERT acontecer e a
+      // venda entrava em dobro no caixa.
       const lancar = db.transaction(() => {
+        if (dados.refExterna) {
+          const existente = db
+            .prepare('SELECT id FROM caixa_movimentacoes WHERE ref_externa = ? LIMIT 1')
+            .get(dados.refExterna)
+          if (existente) return { duplicada: true }
+        }
+
         db.prepare(`
           INSERT INTO caixa_movimentacoes (sessao_id, tipo, forma_pagamento, valor, descricao, ref_externa, criado_em)
           VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1775,8 +1922,26 @@ const dbModule = {
         if (col) {
           db.prepare(`UPDATE caixa_sessoes SET ${col} = ${col} + ? WHERE id = ?`).run(dados.valor, sessao.id)
         }
+        return { duplicada: false }
       })
-      lancar()
+
+      let resultado
+      try {
+        resultado = lancar.immediate()
+      } catch (err) {
+        // O indice unico e a ultima linha de defesa: se outra instancia gravou a
+        // mesma ref_externa entre o check e o INSERT, cai aqui.
+        if (/UNIQUE/i.test(err.message)) {
+          console.log('[caixa] duplicata barrada pelo indice:', dados.refExterna)
+          return { sucesso: true, duplicada: true }
+        }
+        throw err
+      }
+
+      if (resultado.duplicada) {
+        console.log('[caixa] venda ja lancada, ignorando duplicata:', dados.refExterna)
+        return { sucesso: true, duplicada: true }
+      }
 
       return aviso ? { sucesso: true, aviso } : { sucesso: true }
     },

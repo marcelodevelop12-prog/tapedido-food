@@ -42,6 +42,7 @@ const configuracoes = sqliteTable('configuracoes', {
   impressoraPorta: integer('impressora_porta'),
   balancaPorta: text('balanca_porta'),
   balancaBaud: integer('balanca_baud').default(9600),
+  balancaModo: text('balanca_modo').default('continuo'),
   aceitar_dinheiro: integer('aceitar_dinheiro', { mode: 'boolean' }).default(true),
   aceitar_pix: integer('aceitar_pix', { mode: 'boolean' }).default(true),
   aceitar_debito: integer('aceitar_debito', { mode: 'boolean' }).default(true),

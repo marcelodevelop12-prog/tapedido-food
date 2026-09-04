@@ -1,6 +1,6 @@
 {
   "name": "tapedido-food",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Sistema PDV para pequenos negócios alimentícios",
   "main": "electron/main.js",
   "homepage": "./",
@@ -65,7 +65,8 @@
     "asarUnpack": [
       "**/*.node",
       "**/better-sqlite3/**/*",
-      "**/serialport/**/*"
+      "**/serialport/**/*",
+      "**/@serialport/**/*"
     ],
     "win": {
       "target": "nsis",

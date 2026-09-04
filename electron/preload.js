@@ -51,6 +51,7 @@ contextBridge.exposeInMainWorld('api', {
 
   // Mesas
   mesas: {
+    fecharConta: (dados) => invoke('mesas:fecharConta', dados),
     listar: () => invoke('mesas:listar'),
     criar: (dados) => invoke('mesas:criar', dados),
     atualizar: (dados) => invoke('mesas:atualizar', dados),
@@ -233,13 +234,36 @@ contextBridge.exposeInMainWorld('api', {
 
   // Balança serial
   balanca: {
-    listarPortas:  ()           => invoke('balanca:listarPortas'),
-    conectar:      (porta, baud) => invoke('balanca:conectar', porta, baud),
-    desconectar:   ()           => invoke('balanca:desconectar'),
-    status:        ()           => invoke('balanca:status'),
-    // Push events from main process → renderer
-    onPeso:  (cb) => ipcRenderer.on('balanca:peso', (_, peso) => cb(peso)),
-    offPeso: ()   => ipcRenderer.removeAllListeners('balanca:peso'),
+    listarPortas:  ()     => invoke('balanca:listarPortas'),
+    // opts: { porta, baud, modo } — modo 'continuo' ou 'enq'
+    conectar:      (opts) => invoke('balanca:conectar', opts),
+    desconectar:   ()     => invoke('balanca:desconectar'),
+    status:        ()     => invoke('balanca:status'),
+    solicitar:     ()     => invoke('balanca:solicitar'),
+    ultimaLeitura: ()     => invoke('balanca:ultimaLeitura'),
+
+    // Cada assinante recebe seu proprio unsubscribe. removeAllListeners derrubava
+    // o listener das Configuracoes quando o modal de peso fechava.
+    onPeso: (cb) => {
+      const h = (_, leitura) => cb(leitura)
+      ipcRenderer.on('balanca:peso', h)
+      return () => ipcRenderer.removeListener('balanca:peso', h)
+    },
+    onStatus: (cb) => {
+      const h = (_, status) => cb(status)
+      ipcRenderer.on('balanca:status', h)
+      return () => ipcRenderer.removeListener('balanca:status', h)
+    },
+
+    // Captura crua da porta, para suporte tecnico remoto.
+    diagIniciar: () => invoke('balanca:diagIniciar'),
+    diagParar:   () => invoke('balanca:diagParar'),
+    diagAtivo:   () => invoke('balanca:diagAtivo'),
+    onDiagnostico: (cb) => {
+      const h = (_, d) => cb(d)
+      ipcRenderer.on('balanca:diagnostico', h)
+      return () => ipcRenderer.removeListener('balanca:diagnostico', h)
+    },
   },
 })
 
