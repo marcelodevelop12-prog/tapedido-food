@@ -6,8 +6,10 @@ aqui fica o que muda.
 ## Onde estamos
 
 **Plano ativo:** `docs/superpowers/plans/2026-07-31-fundacao-passos-0-3.md`
-**Task atual:** v1.4.0 — rodada de segurança (auditoria) + integração de balança.
-Build gerado, aguardando revisão da árvore e tag.
+**Task atual:** v1.4.1 publicada (PDV) e app do garçom publicado. A autenticação
+por JWT está integrada e validada ponta a ponta nos dois apps. O que falta é o
+portão de adoção: confirmar que a base de clientes migrou antes de fechar a RLS
+das 10 tabelas e revogar o GRANT de `licencas`.
 **Spec:** `docs/superpowers/specs/2026-07-31-remodelagem-tapedido-design.md`
 
 ## Contexto que não está no código
@@ -213,12 +215,17 @@ guarda o **nome**, não o id — sem isso os produtos apontariam para uma
 categoria inexistente e sumiriam dos filtros. Remover é recusado enquanto
 houver produto usando, com a contagem na mensagem.
 
-## 🚧 BLOQUEIO ATIVO — a virada da RLS depende de release publicada
+## 🚧 BLOQUEIO ATIVO — a virada da RLS depende de adoção, não mais de código
 
-Descoberto ao testar: **o JWT do PDV não está na versão que os clientes têm.**
-A tag `v1.2.0` aponta para `f720c792`; o commit que ensina o PDV a pegar token
-é `4b8dddd1`, posterior. Ou seja, todo PDV instalado hoje fala com o Supabase
-usando a chave anon crua.
+**O código acabou.** O que faltava aqui era a integração com a Edge Function
+`entrar` e ela está pronta, publicada e validada ponta a ponta nos dois apps
+(ver a seção da v1.4.1). O bloqueio que resta é de calendário, não de
+implementação: as versões novas precisam chegar às máquinas dos clientes.
+
+O histórico deste bloqueio, mantido porque explica a ordem: em 02/08 o JWT do
+PDV não estava na versão instalada — a tag `v1.2.0` apontava para `f720c792` e
+o commit que ensina o PDV a pegar token, `4b8dddd1`, é posterior. Todo PDV
+instalado falava com o Supabase usando a chave anon crua.
 
 Existe uma licença real ativada em máquina de cliente (loja
 `ed3a1bc2-dfc9-4fd0-b1be-0102cc80d191`). Virar a RLS antes de esse PDV estar
@@ -232,14 +239,17 @@ Ordem obrigatória:
    [v1.3.0](https://github.com/marcelodevelop12-prog/tapedido-food/releases/tag/v1.3.0)
    publicada no GitHub Releases (`latest.yml` + instalador + blockmap), release
    real, não draft. `electron-updater` de cada PDV instalado vai puxar sozinho.
-3. **Confirmar que o PDV do cliente real atualizou e está pegando token** —
-   dá para ver nos logs da função `entrar`. Ainda não confirmado — depende do
-   auto-update chegar na máquina do cliente.
+3. **Confirmar que a base de clientes migrou** para a 1.4.1 (PDV) e para o
+   garçom novo. **É o passo em aberto.**
 4. Só então virar a RLS.
 
 O passo 3 é o portão e não dá para apressar: depende do auto-update chegar na
-máquina do cliente. Enquanto a RLS não vira, nada está quebrado — mas os dados
-das 10 tabelas seguem legíveis por qualquer um com a chave anon.
+máquina de cada cliente. Enquanto a RLS não vira, nada está quebrado — mas as
+10 tabelas (`pedidos`, `mesas`, `comandas`, `comanda_itens`, `itens_pedido`,
+`configuracoes`, `garcons`, `lojas`, `menu_items`, `zonas_entrega`) seguem com
+política `qual: true` para `anon`: qualquer um com a chave do binário lê e
+escreve dado de **qualquer loja cliente**, não só da própria. Confirmado no
+banco, não é suposição.
 
 **Atualização 03/09 — o mesmo portão vale para a tabela `licencas`.** A
 auditoria confirmou que `anon` tem hoje SELECT em `chave`/`status`/`machine_id`
@@ -251,12 +261,20 @@ lojas quebra a ativação de quem ainda está em versão antiga. Ordem: publicar
 1.4.0 → confirmar que os PDVs atualizaram → revogar SELECT/UPDATE de `anon` em
 `licencas`.
 
+**Atualização 04/09 — o GRANT continua aberto, e o portão é o mesmo.** A parte
+do app está feita desde a 1.4.0 e a 1.4.1 já está publicada, mas revogar antes
+de a base migrar quebra a ativação de quem ficou para trás. Os dois
+fechamentos — RLS das 10 tabelas e GRANT de `licencas` — esperam o mesmo sinal:
+confirmação de que os clientes estão na versão nova.
+
 ## Próximo
 
-1. Publicar o app do garçom e uma release do PDV (ambos pedem confirmação —
-   são ações para fora).
-2. Task 6: virada da RLS, só depois de confirmar que o PDV do cliente real
-   está pegando token.
+1. ~~Publicar o app do garçom e uma release do PDV.~~ **Feito em 04/09** — ver
+   a seção da v1.4.1.
+2. **Confirmar a adoção da versão nova pela base de clientes.** É o portão dos
+   dois fechamentos abaixo, e o único item que não depende de escrever código.
+3. Task 6: virada da RLS das 10 tabelas + revogação do GRANT de `anon` em
+   `licencas`, só depois do passo 2.
 
 Features restantes do anúncio, na ordem de risco de reclamação:
 
@@ -591,12 +609,147 @@ Recorte do usuário, por ordem do relatório:
 - **#10 — dinheiro em float sem arredondamento.** Não existe um `toFixed` ou
   `Math.round` em nenhum lugar de `db.js`; os totais da sessão acumulam float.
 
+## v1.4.1 — 401 e realtime que cai calado (04/09)
+
+Rodada curta, com um tema só: os dois pontos em que o app continuava **com cara
+de funcionando depois de já ter perdido o acesso** ao Supabase. Nenhum dos dois
+morde hoje — os dois mordem no dia em que a RLS fechar, que é justamente quando
+seria tarde para descobrir.
+
+251 testes verdes (eram 195 ao fim da 1.4.0), instalador
+`tapedido-food-setup-1.4.1.exe` publicado em
+[v1.4.1](https://github.com/marcelodevelop12-prog/tapedido-food/releases/tag/v1.4.1)
+com os três assets. O app do garçom saiu junto, no commit `eb83e48`, em
+https://tapedido-food-garcom.vercel.app.
+
+### A `entrar` está integrada e validada nos dois apps
+
+Este era o buraco de fundo, e ele fechou. A Edge Function `entrar` troca
+credencial por um JWT com a claim `loja_id`, e agora os dois apps a chamam,
+guardam o token e o usam no lugar da chave anon crua — via `accessToken` do
+`createClient`, que cobre REST **e** Realtime de uma vez.
+
+Validado ponta a ponta, com dado real de cliente, decodificando o token
+localmente (nunca em jwt.io: colar ali um token de 30 dias válido é entregar uma
+credencial funcionando a terceiros). As claims conferidas, nos dois apps:
+
+| Claim | Valor | Por que importa |
+|---|---|---|
+| `loja_id` | UUID da loja | é a claim em que as políticas vão se apoiar |
+| `role` | `anon` | mantém os GRANTs de hoje; outro valor trocaria a role do PostgREST e quebraria tudo |
+| `origem` | `pdv` / `garcom` | confirma que a função pegou o ramo certo |
+| `exp − iat` | 30 dias | folga proposital: PDV de restaurante fica dias sem internet decente |
+
+O PDV guarda a sessão em `sessao-supabase.json` no `userData` (a pasta é
+`tapedido-food`, o `name` do `package.json`, e não "TáPedido Food"); o garçom,
+em `localStorage`. Não existe log de sucesso — só de falha
+(`[sessao] entrar indisponível/recusou/falhou`). Silêncio no log mais o arquivo
+criado com `expira_em` no futuro é o sinal de que deu certo.
+
+### 401 tratado nos dois apps
+
+Renovar só pelo relógio não cobria tudo: o servidor pode recusar um token que
+**ainda não venceu** — segredo do projeto trocado, sessão invalidada. Sem isto o
+PDV ficaria com um token recusado até a próxima janela de renovação, que é de
+dias.
+
+O tratamento vive no `global.fetch` do `createClient`, único ponto por onde toda
+chamada REST passa; deixar isso a cargo de cada consulta garantiria que alguma
+esquecesse. No PDV, o 401 dispara uma renovação e **repete a chamada uma vez**
+com o token novo (só o `Authorization` — `apikey` identifica o projeto, não a
+sessão). Renovação falhou: devolve o 401 e o fallback da chave anon segue
+valendo, como antes. Depois de uma falha há espera de 60 s: servidor de licença
+fora do ar não pode virar centenas de chamadas a `entrar` num turno de almoço.
+No garçom não há renovação silenciosa possível (ver abaixo), então o 401
+descarta a sessão e leva à tela de login.
+
+**403 fica de fora, de propósito.** É a RLS negando a linha com token válido —
+exatamente o que vai passar a acontecer no dia da virada. Deslogar por 403
+tiraria o garçom do salão por causa de uma consulta a dado de outra loja.
+
+`renovarSessaoSupabase` ganhou `{ forcar: true }` porque no 401 o token pode
+estar dentro do prazo e mesmo assim ter sido rejeitado; a checagem de prazo
+diria "não precisa" e deixaria o PDV travado. Quem sabe ler a chave de licença é
+o `db.js`, então ele **registra** o renovador no `sessaoSupabase`, em vez de o
+`sessaoSupabase` passar a conhecer o banco.
+
+### Realtime que caía calado
+
+O `accessToken` cobre REST e WebSocket, mas um token recusado no socket **não
+vira 401**: o subscribe só reporta `CHANNEL_ERROR` e a aplicação segue rodando
+com a tela congelada no último dado recebido. No PDV é a pior falha possível —
+o dono olha o caixa consolidado, vê um número plausível e acredita.
+
+A regra é a mesma nos três lugares que a implementam (`realtimeSupervisor.js` no
+processo principal, `src/lib/realtimeSaude.js` no renderer, e o arquivo de mesmo
+nome no app do garçom):
+
+1. falhou → renova a sessão e remonta o canal, **uma vez**;
+2. falhou de novo → estado `caido`, e **para**. Nada de tentar em laço:
+   reconexão em loop já foi o que estourou cota de egress neste projeto;
+3. voltou (`SUBSCRIBED`) → estado `ok` e o direito a uma nova tentativa, senão
+   um tropeço de rede pela manhã deixaria o app sem realtime até alguém
+   reiniciar.
+
+`CLOSED` não é falha: é o que o `removeChannel` provoca ao desmontar a tela.
+
+O supervisor precisa **sobreviver à reconexão** — o canal novo reporta status no
+mesmo callback. Criar um supervisor novo a cada tentativa zeraria o orçamento de
+tentativas e traria o laço de volta. É o tipo de detalhe que um teste pega e uma
+leitura não: o caso explícito é dez quedas seguidas resultando em uma única
+tentativa.
+
+O PDV consolida os **quatro** canais num estado só — os três do renderer mais o
+do processo principal (`comanda_itens`, por onde chega o pedido do garçom para a
+cozinha), que reporta o dele por IPC. O operador não precisa saber qual caiu, só
+que a tela parou de se atualizar sozinha.
+
+O indicador é uma **barra fixa**, não um toast: toast some, e quem estava
+atendendo o balcão não veria. No PDV fica logo abaixo do cabeçalho, empurrando o
+conteúdo — acima dos números do caixa, que é o lugar onde o dado desatualizado
+engana.
+
+### App do garçom: sessão expirada deixou de ser silenciosa
+
+`precisaRenovar()` era código morto — exportado e nunca chamado. O token vale 30
+dias e nada checava isso: vencido, o cliente Supabase caía na chave anon **em
+silêncio**. Hoje funciona; no dia do corte, para de gravar pedido sem avisar
+ninguém.
+
+Virou `expirando()`, consultada no arranque, ao voltar para o primeiro plano (o
+celular do garçom vive minimizado) e a cada 30 min. Perto de vencer, sessão e
+garçom são descartados e a tela de login volta com um aviso. O código da loja
+fica gravado, para não redigitar.
+
+**Não há renovação silenciosa, e é decisão de produto do usuário.** Ela exigiria
+guardar o código de 4 dígitos no aparelho, e aí quem pegasse o celular teria
+acesso indefinido, não só até o token vencer. Relogar uma vez por mês é o preço.
+
+Armadilha que só apareceu ao testar: descartar sessão e garçom **juntos** não é
+detalhe. Descartando só a sessão, o efeito de arranque deixa de ser idempotente
+— na segunda passada do StrictMode, `expirando()` já é `false` com o garçom
+ainda gravado, e o app cai direto nas mesas sem sessão, em laço de render.
+
+Verificação manual nos dois apps (o repo do garçom segue sem infraestrutura de
+teste, por decisão do usuário): sessão perto de vencer, 401 real do servidor,
+sessão boa, e dez quedas do canal virando uma tentativa só.
+
 ## Pendente
 
 - **Confirmar em campo qual modo da balança funciona** (Contínuo ou ENQ) com a
   Prix Plus real, usando o Modo Diagnóstico. Não dá para saber lendo código.
-- **Revogar SELECT/UPDATE de `anon` em `licencas`** — só depois de confirmar
-  que os PDVs atualizaram para a 1.4.0 (ver bloqueio acima).
+- **Fechar a RLS das 10 tabelas** (`pedidos`, `mesas`, `comandas`,
+  `comanda_itens`, `itens_pedido`, `configuracoes`, `garcons`, `lojas`,
+  `menu_items`, `zonas_entrega`), hoje com `qual: true` para `anon`. **É o item
+  crítico pendente.** O código dos dois apps está pronto e publicado; falta só
+  confirmar que a base de clientes migrou para a 1.4.1 e para o garçom novo.
+  As políticas passam a ser `using ((auth.jwt() ->> 'loja_id')::uuid = loja_id)`
+  — quem usar a chave anon crua não tem a claim e é negado, que é exatamente o
+  corte desejado, sem mexer em GRANT nenhum.
+- **Revogar SELECT/UPDATE de `anon` em `licencas`** (achado #1 da auditoria) —
+  mesmo portão do item acima. A parte do app saiu na 1.4.0 e a 1.4.1 já está
+  publicada; revogar antes de a base migrar quebra a ativação de quem ficou
+  para trás.
 - **Alerta de downtime das Edge Functions** — não há nada configurado no
   repositório (sem `config.toml`, sem webhook, sem log drain). Se existe algo
   no painel do Supabase, não dá para verificar pelo código.
@@ -612,3 +765,6 @@ Recorte do usuário, por ordem do relatório:
 - Verificação end-to-end completa da rodada de QA acima (mesa fechada pelo
   garçom virando pedido, esteira da cozinha, colaboradores no caixa,
   histórico) — adiada pelo usuário pra depois da release publicada.
+- **Confirmar a adoção da 1.4.1 e do garçom novo pela base de clientes.** Não é
+  tarefa de código: é o portão dos dois fechamentos acima, e o único item que
+  ainda separa o projeto de ter os dados de cada loja isolados de verdade.
