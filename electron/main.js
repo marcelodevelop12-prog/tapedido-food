@@ -117,6 +117,16 @@ app.whenReady().then(() => {
     try { return require('./sessaoSupabase').tokenAtual() } catch { return null }
   })
 
+  // Pedido de renovacao vindo do renderer: e o que a tela faz quando um canal
+  // de realtime cai com o token recusado. Forca porque o token pode estar
+  // dentro do prazo e mesmo assim ter sido rejeitado pelo servidor.
+  ipcMain.handle('sessao:renovar', async () => {
+    try { return await db.licenca.renovarSessaoSupabase({ forcar: true }) } catch (e) {
+      console.error('[sessao] renovacao pedida pelo renderer falhou:', e.message)
+      return { sucesso: false }
+    }
+  })
+
   // Loja
   ipcMain.handle('loja:get', () => db.loja.get())
   ipcMain.handle('loja:update', (_, dados) => db.loja.update(dados))

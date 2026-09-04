@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { supabase } from '../lib/supabaseClient'
 import { api } from '../lib/api'
+import { vigiarCanal, esquecerCanal } from '../lib/realtimeSaude'
 
 /**
  * Ao montar:
@@ -59,7 +60,15 @@ export function useRealtimeMesas(setMesas) {
       if (cancelado) return
 
       // ── 2. Subscription realtime ─────────────────────────────────────────────
-      const channelName = `mesas-pdv-${lojaId}-${Date.now()}`
+      // O canal cai calado quando o token e recusado no WebSocket. `vigiarCanal`
+      // renova e remonta uma vez; na segunda queda acende o aviso na tela.
+      // Ver src/lib/realtimeSaude.js.
+      const vigia = vigiarCanal('mesas', {
+        reconectar: () => {
+          if (channel) supabase.removeChannel(channel)
+          montarCanal()
+        },
+      })
 
       function patchMesa(remota) {
         setMesas(prev => prev.map(m => {
@@ -69,8 +78,10 @@ export function useRealtimeMesas(setMesas) {
         }))
       }
 
+      function montarCanal() {
+      // Nome novo a cada montagem: o servidor ainda considera o anterior subscrito.
       channel = supabase
-        .channel(channelName)
+        .channel(`mesas-pdv-${lojaId}-${Date.now()}`)
 
         // -- mesas: status direto (garcom atualiza mesas.status) --
         .on('postgres_changes',
@@ -126,14 +137,18 @@ export function useRealtimeMesas(setMesas) {
           }
         )
 
-        .subscribe((status) => {
-          console.log('[RT mesas] status:', status)
-        })
+        .subscribe(vigia)
+      }
+
+      montarCanal()
     }
 
     iniciar()
     return () => {
       cancelado = true
+      // Sem esquecer, um canal caido cuja tela ja fechou manteria o aviso na
+      // frente do operador para sempre.
+      esquecerCanal('mesas')
       if (channel) supabase.removeChannel(channel)
     }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps

@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from 'react'
 import { supabase } from '../lib/supabaseClient'
 import { api } from '../lib/api'
+import { vigiarCanal, esquecerCanal } from '../lib/realtimeSaude'
 
 export function useRealtimeComandaItens(mesa) {
   const [itens, setItens] = useState([])
@@ -50,17 +51,25 @@ export function useRealtimeComandaItens(mesa) {
 
       await buscarItens()
 
-      // Escuta novos itens em tempo real
-      if (channelItensRef.current) supabase.removeChannel(channelItensRef.current)
-      channelItensRef.current = supabase
-        .channel(`comanda-itens-${comandaId}-${Date.now()}`)
-        .on('postgres_changes', {
-          event: '*',
-          schema: 'public',
-          table: 'comanda_itens',
-          filter: `comanda_id=eq.${comandaId}`,
-        }, () => buscarItens())
-        .subscribe((status) => console.log('[RT comanda_itens] status:', status))
+      // Escuta novos itens em tempo real. O canal cai calado quando o token e
+      // recusado no WebSocket; `vigiarCanal` renova e remonta uma vez e, na
+      // segunda queda, acende o aviso na tela (ver src/lib/realtimeSaude.js).
+      const vigia = vigiarCanal('comanda-itens', { reconectar: montarItens })
+
+      function montarItens() {
+        if (channelItensRef.current) supabase.removeChannel(channelItensRef.current)
+        channelItensRef.current = supabase
+          .channel(`comanda-itens-${comandaId}-${Date.now()}`)
+          .on('postgres_changes', {
+            event: '*',
+            schema: 'public',
+            table: 'comanda_itens',
+            filter: `comanda_id=eq.${comandaId}`,
+          }, () => buscarItens())
+          .subscribe(vigia)
+      }
+
+      montarItens()
     }
 
     async function iniciar() {
@@ -76,25 +85,35 @@ export function useRealtimeComandaItens(mesa) {
       await iniciarComanda(mesaSupabaseId, lojaId)
 
       // Escuta INSERT em comandas para essa mesa (caso garcom abra depois)
-      if (channelComandasRef.current) supabase.removeChannel(channelComandasRef.current)
-      channelComandasRef.current = supabase
-        .channel(`comandas-mesa-${mesaSupabaseId}-${Date.now()}`)
-        .on('postgres_changes', {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'comandas',
-          filter: `mesa_id=eq.${mesaSupabaseId}`,
-        }, (payload) => {
-          console.log('[comanda_itens] nova comanda detectada:', payload.new.id)
-          if (!cancelado) iniciarComanda(mesaSupabaseId, lojaId)
-        })
-        .subscribe((status) => console.log('[RT comandas-mesa] status:', status))
+      const vigiaComandas = vigiarCanal('comandas-mesa', { reconectar: montarComandas })
+
+      function montarComandas() {
+        if (channelComandasRef.current) supabase.removeChannel(channelComandasRef.current)
+        channelComandasRef.current = supabase
+          .channel(`comandas-mesa-${mesaSupabaseId}-${Date.now()}`)
+          .on('postgres_changes', {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'comandas',
+            filter: `mesa_id=eq.${mesaSupabaseId}`,
+          }, (payload) => {
+            console.log('[comanda_itens] nova comanda detectada:', payload.new.id)
+            if (!cancelado) iniciarComanda(mesaSupabaseId, lojaId)
+          })
+          .subscribe(vigiaComandas)
+      }
+
+      montarComandas()
     }
 
     iniciar()
 
     return () => {
       cancelado = true
+      // A tela da comanda fecha o tempo todo; sem esquecer, um canal que caiu
+      // manteria o aviso aceso depois de a tela nem existir mais.
+      esquecerCanal('comanda-itens')
+      esquecerCanal('comandas-mesa')
       if (channelItensRef.current) supabase.removeChannel(channelItensRef.current)
       if (channelComandasRef.current) supabase.removeChannel(channelComandasRef.current)
       channelItensRef.current = null

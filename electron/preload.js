@@ -20,9 +20,23 @@ contextBridge.exposeInMainWorld('api', {
 
   // Sessão do Supabase — o renderer assina canais de realtime direto (ver
   // src/lib/supabaseClient.js) e precisa do mesmo token que o processo main.
-  // Só leitura: quem renova é o main.
+  // Quem tem a chave de licença é o main; `renovar` só pede que ele renove.
   sessao: {
     token: () => invoke('sessao:token'),
+    renovar: () => invoke('sessao:renovar'),
+  },
+
+  // Saúde do canal de realtime do processo principal. O renderer junta este
+  // estado ao dos canais dele para decidir o aviso na tela (ver
+  // src/lib/realtimeSaude.js).
+  realtime: {
+    onEstado: (cb) => {
+      const ouvinte = (_evento, dados) => cb(dados)
+      ipcRenderer.on('realtime:estado', ouvinte)
+      // Devolve o cancelamento em vez de um removeAllListeners: com dois
+      // assinantes, limpar tudo derrubaria o outro junto.
+      return () => ipcRenderer.removeListener('realtime:estado', ouvinte)
+    },
   },
 
   // Loja

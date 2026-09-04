@@ -138,6 +138,65 @@ async function renovar({ chave, machineId, lojaId }) {
   return renovando
 }
 
+// ── 401 vindo do PostgREST ─────────────────────────────────────────────────
+// Renovar só pelo relógio não cobre tudo: o servidor pode recusar um token que
+// ainda não venceu — segredo do projeto trocado, sessão invalidada no servidor.
+// Sem isto o PDV ficaria com um token recusado até a próxima janela de
+// renovação, que é de dias.
+//
+// Quem sabe ler a licença do SQLite é o db.js, não este módulo. Ele registra
+// aqui a função que renova, e este arquivo continua sem tocar no banco.
+
+let renovador = null
+let falhaRecente = 0
+
+// Servidor de licença fora do ar não pode virar uma chamada a `entrar` por
+// requisição: um turno de almoço são centenas delas.
+const ESPERA_APOS_FALHA_MS = 60 * 1000
+
+function registrarRenovador(fn) {
+  renovador = fn
+}
+
+async function renovarPor401() {
+  if (!renovador) return false
+  if (Date.now() - falhaRecente < ESPERA_APOS_FALHA_MS) return false
+
+  try {
+    const r = await renovador()
+    if (r?.sucesso) return true
+  } catch (err) {
+    console.log('[sessao] renovação por 401 falhou:', err?.message || err)
+  }
+  falhaRecente = Date.now()
+  return false
+}
+
+/**
+ * Envolve o `fetch` que o supabase-js usa. É o único ponto por onde todas as
+ * chamadas REST passam — deixar isso a cargo de cada consulta garantiria que
+ * alguma esquecesse.
+ *
+ * 403 fica de fora de propósito: é a RLS negando a linha, com token válido.
+ * Renovar ali seria martelar o servidor de licença a cada consulta legítima a
+ * dado de outra loja.
+ */
+function criarFetch(fetchBase = fetch) {
+  return async (url, opcoes = {}) => {
+    const resp = await fetchBase(url, opcoes)
+    if (resp.status !== 401) return resp
+
+    if (!(await renovarPor401())) return resp
+
+    // Repetir com o mesmo cabeçalho levaria outro 401: o supabase-js já montou
+    // esta requisição com o token velho. `apikey` não muda — identifica o
+    // projeto, não a sessão.
+    const cabecalhos = new Headers(opcoes.headers || {})
+    cabecalhos.set('Authorization', `Bearer ${tokenAtual()}`)
+    return fetchBase(url, { ...opcoes, headers: cabecalhos })
+  }
+}
+
 module.exports = {
   SUPABASE_URL,
   SUPABASE_ANON_KEY,
@@ -147,4 +206,6 @@ module.exports = {
   precisaRenovar,
   renovar,
   limpar,
+  registrarRenovador,
+  criarFetch,
 }

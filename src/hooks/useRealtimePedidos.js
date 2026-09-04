@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback } from 'react'
 import { supabase } from '../lib/supabaseClient'
 import { api } from '../lib/api'
+import { vigiarCanal, esquecerCanal } from '../lib/realtimeSaude'
 
 function tocarSomNotificacao() {
   try {
@@ -61,6 +62,16 @@ export function useRealtimePedidos(onNovoPedido) {
         return
       }
 
+      // O canal cai calado quando o token e recusado no WebSocket: renova e
+      // remonta uma vez, e na segunda queda acende o aviso na tela.
+      const vigia = vigiarCanal('pedidos', {
+        reconectar: () => {
+          if (channel) supabase.removeChannel(channel)
+          montarCanal()
+        },
+      })
+
+      function montarCanal() {
       // Nome único por invocação — evita canal já subscrito no React Strict Mode
       const channelName = `pedidos-garcom-${lojaId}-${Date.now()}`
       console.log('[RT pedidos] iniciando canal', channelName)
@@ -85,13 +96,17 @@ export function useRealtimePedidos(onNovoPedido) {
             onNovoPedido?.(pedido)
           }
         )
-        .subscribe((status) => {
-          console.log('[RT pedidos] status:', status)
-        })
+        .subscribe(vigia)
+      }
+
+      montarCanal()
     }
 
     iniciar()
-    return () => { if (channel) supabase.removeChannel(channel) }
+    return () => {
+      esquecerCanal('pedidos')
+      if (channel) supabase.removeChannel(channel)
+    }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   return { pedidosNovos, limparPedidos, limparPedidosMesa }

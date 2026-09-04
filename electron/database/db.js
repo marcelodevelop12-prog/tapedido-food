@@ -31,13 +31,15 @@ try {
     // existe, e a chave anon quando não — o fallback que permite publicar esta
     // versão antes de fechar o RLS.
     accessToken: async () => sessaoSupabase.tokenAtual(),
-    global: { fetch: fetch },
+    // criarFetch trata o 401: renova a sessao uma vez e repete a chamada. Ver
+    // electron/sessaoSupabase.js.
+    global: { fetch: sessaoSupabase.criarFetch(fetch) },
     realtime: { transport: ws },
   })
 } catch (err) {
   console.error('Aviso: Supabase/supabaseSync falhou ao carregar:', err.message)
   supabaseSync = { fecharComandaSupabase: async () => {}, criarLoja: async () => null, sincronizarTodasMesas: async () => [], listarGarcons: async () => [], adicionarGarcom: async () => {}, deletarGarcom: async () => {}, verificarConexao: async () => false }
-  sessaoSupabase = { configurar: () => {}, tokenAtual: () => null, lojaDoToken: () => null, precisaRenovar: () => false, renovar: async () => ({ sucesso: false }), limpar: () => {} }
+  sessaoSupabase = { configurar: () => {}, tokenAtual: () => null, lojaDoToken: () => null, precisaRenovar: () => false, renovar: async () => ({ sucesso: false }), limpar: () => {}, registrarRenovador: () => {}, criarFetch: (f) => f }
 }
 
 const userDataPath = app ? app.getPath('userData') : '.'
@@ -1042,9 +1044,13 @@ const dbModule = {
     //
     // Nunca bloqueia nem lança: falhar aqui só significa continuar na chave
     // anon, que é exatamente o comportamento de hoje.
-    async renovarSessaoSupabase() {
+    async renovarSessaoSupabase({ forcar = false } = {}) {
       try {
-        if (!sessaoSupabase.precisaRenovar()) return { sucesso: true, jaValida: true }
+        // `forcar` vem do tratamento de 401: ali o token pode estar dentro da
+        // validade e mesmo assim ter sido recusado pelo servidor, entao a
+        // checagem de prazo diria "nao precisa" e deixaria o PDV travado com um
+        // token que nao vale mais.
+        if (!forcar && !sessaoSupabase.precisaRenovar()) return { sucesso: true, jaValida: true }
 
         const lic = db.prepare("SELECT chave FROM licenca WHERE modo_demo = 0 LIMIT 1").get()
         if (!lic?.chave) return { sucesso: false, motivo: 'sem licenca ativada' }
@@ -2350,5 +2356,14 @@ const dbModule = {
 }
 
 dbModule.getRawDb = () => db
+
+// Fecha o circuito do 401: o sessaoSupabase intercepta a resposta, mas quem sabe
+// ler a chave de licenca do SQLite e este modulo. Registrar aqui evita que o
+// sessaoSupabase precise conhecer o banco.
+try {
+  sessaoSupabase.registrarRenovador(() => dbModule.licenca.renovarSessaoSupabase({ forcar: true }))
+} catch (err) {
+  console.warn('[db] renovador de sessao nao registrado:', err.message)
+}
 
 module.exports = dbModule

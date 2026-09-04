@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { api } from '../lib/api'
 import UpdateNotification from './UpdateNotification'
+import AvisoRealtime from './AvisoRealtime'
 
 const navItems = [
   { path: '/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
@@ -105,6 +106,10 @@ export default function Layout({ modoDemo }) {
             </button>
           </div>
         </header>
+
+        {/* Realtime caido: barra que fica, logo abaixo do cabecalho. Ver
+            src/components/AvisoRealtime.jsx. */}
+        <AvisoRealtime />
 
         {/* Content */}
         <main className="flex-1 overflow-auto p-6">

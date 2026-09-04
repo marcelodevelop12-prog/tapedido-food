@@ -5,6 +5,7 @@ const crypto = require('crypto')
 const ws = require('ws')
 
 const sessao = require('./sessaoSupabase')
+const { criarSupervisor } = require('./realtimeSupervisor')
 
 const SUPABASE_URL = sessao.SUPABASE_URL
 const SUPABASE_ANON_KEY = sessao.SUPABASE_ANON_KEY
@@ -24,7 +25,9 @@ function sb() {
         transport: ws,
       },
       global: {
-        fetch: fetch,
+        // Trata o 401: renova a sessao uma vez e repete a chamada. Ver
+        // electron/sessaoSupabase.js.
+        fetch: sessao.criarFetch(fetch),
       },
     })
   }
@@ -579,140 +582,163 @@ async function resolverNomeMesa(mesaId) {
 function iniciarRealtime(lojaId, mainWindow, db) {
   if (!lojaId) return
 
-  sb().channel('pdv-realtime')
-    .on('postgres_changes', {
-      event: 'INSERT',
-      schema: 'public',
-      table: 'comanda_itens',
-      // Filtro no servidor. Antes comanda_itens nao tinha loja_id e este canal
-      // recebia os itens de TODAS as lojas — dado de um cliente trafegando para
-      // a maquina de outro. A coluna e preenchida por trigger no banco, sempre
-      // derivada da comanda, entao nao da para forjar pelo payload.
-      filter: `loja_id=eq.${lojaId}`,
-    }, async (payload) => {
-      // Segunda barreira, de proposito: se o filtro acima for removido ou
-      // configurado errado um dia, o vazamento nao volta silenciosamente.
-      // O resultado fica em cache, entao custa uma consulta por comanda.
-      if (!(await itemPertenceALoja(payload.new.comanda_id, lojaId))) return
-      console.log('[Realtime] comanda_itens INSERT:', payload.new)
+  let canal = null
+
+  // O canal cai calado (ver electron/realtimeSupervisor.js). Este e o mais
+  // critico dos quatro do PDV: e por ele que chega o item lancado pelo garcom.
+  // Sem aviso, a cozinha simplesmente para de receber comanda e ninguem sabe.
+  const supervisor = criarSupervisor({
+    renovar: () => db?.licenca?.renovarSessaoSupabase?.({ forcar: true }),
+    reconectar: () => {
+      // Nome novo a cada tentativa: reaproveitar o anterior esbarra num canal
+      // que o servidor ainda considera subscrito.
+      if (canal) { try { sb().removeChannel(canal) } catch {} }
+      montarCanal()
+    },
+    aoEstado: (estado) => {
+      console.log('[Realtime] saude do canal:', estado)
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('realtime:novoItem', payload.new)
+        mainWindow.webContents.send('realtime:estado', { canal: 'pdv-realtime', estado })
       }
-      // Vira um ticket de cozinha na esteira de Pedidos (Novo -> Preparando ->
-      // Pronto), igual delivery. Antes disto, item pedido pelo garcom nao
-      // aparecia em lugar nenhum ate a conta fechar — a cozinha nao tinha como
-      // saber que tinha pedido novo.
-      try {
-        const { data: comanda } = await sb()
-          .from('comandas')
-          .select('mesa_id')
-          .eq('id', payload.new.comanda_id)
-          .maybeSingle()
-        const mesaNome = await resolverNomeMesa(comanda?.mesa_id)
-        db.pedidosCozinha.criar({
-          mesa: mesaNome,
-          nomeItem: payload.new.nome_item,
-          quantidade: payload.new.quantidade,
-        })
-      } catch (err) {
-        console.error('[Realtime] erro ao criar ticket de cozinha:', err.message)
-      }
-    })
-    .on('postgres_changes', {
-      event: 'UPDATE',
-      schema: 'public',
-      table: 'comandas',
-      filter: `loja_id=eq.${lojaId}`,
-    }, async (payload) => {
-      console.log('[Realtime] comandas UPDATE:', payload.new)
-      if (payload.new.status !== 'fechada') return
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('realtime:comandaFechada', payload.new)
-      }
-      // Registra venda no caixa automaticamente e cria o pedido no historico.
-      //
-      // Cuidado: quando e o PROPRIO PDV que fecha a mesa, ele ja lancou a venda
-      // no caixa e ja criou o pedido, e so depois marcou a comanda como fechada
-      // no Supabase — o que faz este mesmo listener receber o eco da alteracao.
-      // Repetir aqui duplicava toda venda de mesa fechada pelo PDV.
-      //
-      // Quem fecha pelo app do garcom sempre grava forma_pagamento; o PDV nao
-      // grava. A ausencia do campo identifica o eco.
-      const formaPagamento = payload.new.forma_pagamento
-      const total = payload.new.total || 0
-      const mesaNome = await resolverNomeMesa(payload.new.mesa_id)
-      if (!formaPagamento) {
-        console.log('[Realtime] comanda fechada pelo proprio PDV, venda ja lancada — ignorando')
-      } else if (total > 0) {
+    },
+  })
+
+  function montarCanal() {
+    canal = sb().channel(`pdv-realtime-${Date.now()}`)
+      .on('postgres_changes', {
+        event: 'INSERT',
+        schema: 'public',
+        table: 'comanda_itens',
+        // Filtro no servidor. Antes comanda_itens nao tinha loja_id e este canal
+        // recebia os itens de TODAS as lojas — dado de um cliente trafegando para
+        // a maquina de outro. A coluna e preenchida por trigger no banco, sempre
+        // derivada da comanda, entao nao da para forjar pelo payload.
+        filter: `loja_id=eq.${lojaId}`,
+      }, async (payload) => {
+        // Segunda barreira, de proposito: se o filtro acima for removido ou
+        // configurado errado um dia, o vazamento nao volta silenciosamente.
+        // O resultado fica em cache, entao custa uma consulta por comanda.
+        if (!(await itemPertenceALoja(payload.new.comanda_id, lojaId))) return
+        console.log('[Realtime] comanda_itens INSERT:', payload.new)
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('realtime:novoItem', payload.new)
+        }
+        // Vira um ticket de cozinha na esteira de Pedidos (Novo -> Preparando ->
+        // Pronto), igual delivery. Antes disto, item pedido pelo garcom nao
+        // aparecia em lugar nenhum ate a conta fechar — a cozinha nao tinha como
+        // saber que tinha pedido novo.
         try {
-          db.caixa.registrarVenda({
-            formaPagamento,
-            valor: total,
-            descricao: 'Mesa fechada pelo garçom',
-            refExterna: `comanda:${payload.new.id}`,
+          const { data: comanda } = await sb()
+            .from('comandas')
+            .select('mesa_id')
+            .eq('id', payload.new.comanda_id)
+            .maybeSingle()
+          const mesaNome = await resolverNomeMesa(comanda?.mesa_id)
+          db.pedidosCozinha.criar({
+            mesa: mesaNome,
+            nomeItem: payload.new.nome_item,
+            quantidade: payload.new.quantidade,
           })
-          console.log('[Realtime] venda registrada no caixa:', total, formaPagamento)
         } catch (err) {
-          console.error('[Realtime] erro ao registrar venda:', err.message)
+          console.error('[Realtime] erro ao criar ticket de cozinha:', err.message)
         }
-        // Sem isto a venda ficava so no caixa — nunca aparecia na esteira de
-        // Pedidos (aba Finalizados), porque so o PDV fechando a propria mesa
-        // criava esse registro. Mesmo bug de "path duplo" que o caixa ja
-        // resolve com refExterna; aqui faltava o equivalente para pedidos.
+      })
+      .on('postgres_changes', {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'comandas',
+        filter: `loja_id=eq.${lojaId}`,
+      }, async (payload) => {
+        console.log('[Realtime] comandas UPDATE:', payload.new)
+        if (payload.new.status !== 'fechada') return
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('realtime:comandaFechada', payload.new)
+        }
+        // Registra venda no caixa automaticamente e cria o pedido no historico.
+        //
+        // Cuidado: quando e o PROPRIO PDV que fecha a mesa, ele ja lancou a venda
+        // no caixa e ja criou o pedido, e so depois marcou a comanda como fechada
+        // no Supabase — o que faz este mesmo listener receber o eco da alteracao.
+        // Repetir aqui duplicava toda venda de mesa fechada pelo PDV.
+        //
+        // Quem fecha pelo app do garcom sempre grava forma_pagamento; o PDV nao
+        // grava. A ausencia do campo identifica o eco.
+        const formaPagamento = payload.new.forma_pagamento
+        const total = payload.new.total || 0
+        const mesaNome = await resolverNomeMesa(payload.new.mesa_id)
+        if (!formaPagamento) {
+          console.log('[Realtime] comanda fechada pelo proprio PDV, venda ja lancada — ignorando')
+        } else if (total > 0) {
+          try {
+            db.caixa.registrarVenda({
+              formaPagamento,
+              valor: total,
+              descricao: 'Mesa fechada pelo garçom',
+              refExterna: `comanda:${payload.new.id}`,
+            })
+            console.log('[Realtime] venda registrada no caixa:', total, formaPagamento)
+          } catch (err) {
+            console.error('[Realtime] erro ao registrar venda:', err.message)
+          }
+          // Sem isto a venda ficava so no caixa — nunca aparecia na esteira de
+          // Pedidos (aba Finalizados), porque so o PDV fechando a propria mesa
+          // criava esse registro. Mesmo bug de "path duplo" que o caixa ja
+          // resolve com refExterna; aqui faltava o equivalente para pedidos.
+          try {
+            const { data: itensSupabase } = await sb()
+              .from('comanda_itens')
+              .select('*')
+              .eq('comanda_id', payload.new.id)
+            db.pedidos.criar({
+              tipoEntrega: 'mesa',
+              nomeCliente: mesaNome,
+              mesa: mesaNome,
+              formaPagamento,
+              subtotal: total,
+              total,
+              status: 'entregue',
+              itens: (itensSupabase || []).map(i => ({
+                menuItemId: i.menu_item_id ?? null,
+                nomeItem: i.nome_item,
+                quantidade: i.quantidade,
+                precoUnitario: i.preco_unitario,
+                subtotal: i.subtotal ?? (i.preco_unitario * i.quantidade),
+              })),
+            })
+            console.log('[Realtime] pedido registrado no historico:', payload.new.id)
+          } catch (err) {
+            console.error('[Realtime] erro ao registrar pedido da mesa:', err.message)
+          }
+        }
+        // Qualquer ticket de cozinha que a mesa ainda tinha em aberto vira
+        // 'entregue' — a mesa ja pagou e foi embora, nao faz sentido continuar
+        // preso em "Novo"/"Preparando" na esteira.
         try {
-          const { data: itensSupabase } = await sb()
-            .from('comanda_itens')
-            .select('*')
-            .eq('comanda_id', payload.new.id)
-          db.pedidos.criar({
-            tipoEntrega: 'mesa',
-            nomeCliente: mesaNome,
-            mesa: mesaNome,
-            formaPagamento,
-            subtotal: total,
-            total,
-            status: 'entregue',
-            itens: (itensSupabase || []).map(i => ({
-              menuItemId: i.menu_item_id ?? null,
-              nomeItem: i.nome_item,
-              quantidade: i.quantidade,
-              precoUnitario: i.preco_unitario,
-              subtotal: i.subtotal ?? (i.preco_unitario * i.quantidade),
-            })),
-          })
-          console.log('[Realtime] pedido registrado no historico:', payload.new.id)
+          db.pedidosCozinha.resolverPorMesa(mesaNome)
         } catch (err) {
-          console.error('[Realtime] erro ao registrar pedido da mesa:', err.message)
+          console.error('[Realtime] erro ao resolver tickets de cozinha:', err.message)
         }
-      }
-      // Qualquer ticket de cozinha que a mesa ainda tinha em aberto vira
-      // 'entregue' — a mesa ja pagou e foi embora, nao faz sentido continuar
-      // preso em "Novo"/"Preparando" na esteira.
-      try {
-        db.pedidosCozinha.resolverPorMesa(mesaNome)
-      } catch (err) {
-        console.error('[Realtime] erro ao resolver tickets de cozinha:', err.message)
-      }
-      // Impressao automatica se configurado
-      try {
-        const cfg = db.config.get()
-        if (cfg?.impressao_automatica) {
-          const itens = payload.new.itens || []
-          db.impressao.recibo({
-            tipo: 'mesa',
-            mesa: mesaNome,
-            formaPagamento: payload.new.forma_pagamento || 'dinheiro',
-            total: payload.new.total || 0,
-            itens,
-          })
+        // Impressao automatica se configurado
+        try {
+          const cfg = db.config.get()
+          if (cfg?.impressao_automatica) {
+            const itens = payload.new.itens || []
+            db.impressao.recibo({
+              tipo: 'mesa',
+              mesa: mesaNome,
+              formaPagamento: payload.new.forma_pagamento || 'dinheiro',
+              total: payload.new.total || 0,
+              itens,
+            })
+          }
+        } catch (err) {
+          console.error('[Realtime] erro ao imprimir recibo:', err.message)
         }
-      } catch (err) {
-        console.error('[Realtime] erro ao imprimir recibo:', err.message)
-      }
-    })
-    .subscribe((status) => {
-      console.log('[Realtime] status:', status)
-    })
+      })
+      .subscribe(supervisor)
+  }
+
+  montarCanal()
 }
 module.exports = {
   criarLoja,
