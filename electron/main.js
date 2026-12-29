@@ -7,6 +7,7 @@ const supabaseSync = require('./supabaseSync')
 const { protocoloPermitido } = require('./urlExterna')
 
 let mainWindow
+let importarFechamentosGarcom
 let estaEmDemo = false
 
 function createWindow() {
@@ -220,7 +221,11 @@ app.whenReady().then(() => {
   // Caixa
   ipcMain.handle('caixa:sessaoAtual', () => db.caixa.sessaoAtual())
   ipcMain.handle('caixa:sessoes', (_, dias) => db.caixa.sessoes(dias))
-  ipcMain.handle('caixa:abrir', (_, dados) => db.caixa.abrir(dados))
+  ipcMain.handle('caixa:abrir', async (_, dados) => {
+    const sessao = db.caixa.abrir(dados)
+    void importarFechamentosGarcom?.()
+    return sessao
+  })
   ipcMain.handle('caixa:fechar', (_, dados) => db.caixa.fechar(dados))
   ipcMain.handle('caixa:registrarVenda', (_, dados) => db.caixa.registrarVenda(dados))
   ipcMain.handle('caixa:registrarVendaDelivery', (_, dados) => db.caixa.registrarVendaDelivery(dados))
@@ -432,7 +437,7 @@ app.whenReady().then(() => {
   // Inicia Realtime do app do garcom
   const realtimeCfg = db.config.get()
   if (realtimeCfg?.supabase_loja_id) {
-    supabaseSync.iniciarRealtime(realtimeCfg.supabase_loja_id, mainWindow, db)
+    importarFechamentosGarcom = supabaseSync.iniciarRealtime(realtimeCfg.supabase_loja_id, mainWindow, db)
     console.log('[Realtime] iniciado para loja:', realtimeCfg.supabase_loja_id)
 
     // Reconcilia supabase_ids das mesas em background — corrige divergências entre

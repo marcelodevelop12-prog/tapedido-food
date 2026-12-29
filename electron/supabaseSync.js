@@ -6,6 +6,7 @@ const ws = require('ws')
 
 const sessao = require('./sessaoSupabase')
 const { criarSupervisor } = require('./realtimeSupervisor')
+const { criarImportadorFechamentos } = require('./fechamentosGarcom')
 
 const SUPABASE_URL = sessao.SUPABASE_URL
 const SUPABASE_ANON_KEY = sessao.SUPABASE_ANON_KEY
@@ -583,6 +584,37 @@ function iniciarRealtime(lojaId, mainWindow, db) {
   if (!lojaId) return
 
   let canal = null
+  const importarFechamentos = criarImportadorFechamentos({
+    listar: async (cursor) => {
+      const { data, error } = await sb().from('fechamentos_garcom')
+        .select('id, comanda_id, mesa_nome, forma_pagamento, total, itens')
+        .eq('loja_id', lojaId).is('confirmado_em', null).gt('id', cursor).order('id').limit(50)
+      if (error) throw error
+      return data
+    },
+    registrar: (registro) => db.caixa.registrarFechamentoGarcom(registro),
+    confirmar: async (id) => {
+      const { error } = await sb().from('fechamentos_garcom')
+        .update({ confirmado_em: agora() }).eq('id', id).eq('loja_id', lojaId).is('confirmado_em', null)
+      if (error) throw error
+    },
+    aoRegistrar: (registro) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('realtime:comandaFechada', { id: registro.comanda_id })
+        mainWindow.webContents.send('realtime:vendaGarcom')
+      }
+      if (db.config.get()?.impressao_automatica) {
+        Promise.resolve().then(() => db.impressao.recibo({
+          tipo: 'mesa', mesa: registro.mesa_nome, formaPagamento: registro.forma_pagamento,
+          total: registro.total, itens: registro.itens.map(item => ({
+            nome_item: item.nomeItem, quantidade: item.quantidade, preco_unitario: item.precoUnitario,
+            subtotal: item.quantidade * item.precoUnitario, observacao: item.observacao,
+          })),
+        })).catch(erro => console.error('[fechamentos] falha ao imprimir:', erro.message))
+      }
+    },
+    aoFalhar: (erro, id) => console.error('[fechamentos] pendente de sincronização:', id, erro.message),
+  })
 
   // O canal cai calado (ver electron/realtimeSupervisor.js). Este e o mais
   // critico dos quatro do PDV: e por ele que chega o item lancado pelo garcom.
@@ -597,6 +629,7 @@ function iniciarRealtime(lojaId, mainWindow, db) {
     },
     aoEstado: (estado) => {
       console.log('[Realtime] saude do canal:', estado)
+      if (estado === 'ok') void importarFechamentos()
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('realtime:estado', { canal: 'pdv-realtime', estado })
       }
@@ -635,6 +668,7 @@ function iniciarRealtime(lojaId, mainWindow, db) {
             .maybeSingle()
           const mesaNome = await resolverNomeMesa(comanda?.mesa_id)
           db.pedidosCozinha.criar({
+            comandaId: payload.new.comanda_id,
             mesa: mesaNome,
             nomeItem: payload.new.nome_item,
             quantidade: payload.new.quantidade,
@@ -651,94 +685,20 @@ function iniciarRealtime(lojaId, mainWindow, db) {
       }, async (payload) => {
         console.log('[Realtime] comandas UPDATE:', payload.new)
         if (payload.new.status !== 'fechada') return
-        if (mainWindow && !mainWindow.isDestroyed()) {
+        if (payload.new.forma_pagamento) {
+          void importarFechamentos()
+        } else if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('realtime:comandaFechada', payload.new)
-        }
-        // Registra venda no caixa automaticamente e cria o pedido no historico.
-        //
-        // Cuidado: quando e o PROPRIO PDV que fecha a mesa, ele ja lancou a venda
-        // no caixa e ja criou o pedido, e so depois marcou a comanda como fechada
-        // no Supabase — o que faz este mesmo listener receber o eco da alteracao.
-        // Repetir aqui duplicava toda venda de mesa fechada pelo PDV.
-        //
-        // Quem fecha pelo app do garcom sempre grava forma_pagamento; o PDV nao
-        // grava. A ausencia do campo identifica o eco.
-        const formaPagamento = payload.new.forma_pagamento
-        const total = payload.new.total || 0
-        const mesaNome = await resolverNomeMesa(payload.new.mesa_id)
-        if (!formaPagamento) {
-          console.log('[Realtime] comanda fechada pelo proprio PDV, venda ja lancada — ignorando')
-        } else if (total > 0) {
-          try {
-            db.caixa.registrarVenda({
-              formaPagamento,
-              valor: total,
-              descricao: 'Mesa fechada pelo garçom',
-              refExterna: `comanda:${payload.new.id}`,
-            })
-            console.log('[Realtime] venda registrada no caixa:', total, formaPagamento)
-          } catch (err) {
-            console.error('[Realtime] erro ao registrar venda:', err.message)
-          }
-          // Sem isto a venda ficava so no caixa — nunca aparecia na esteira de
-          // Pedidos (aba Finalizados), porque so o PDV fechando a propria mesa
-          // criava esse registro. Mesmo bug de "path duplo" que o caixa ja
-          // resolve com refExterna; aqui faltava o equivalente para pedidos.
-          try {
-            const { data: itensSupabase } = await sb()
-              .from('comanda_itens')
-              .select('*')
-              .eq('comanda_id', payload.new.id)
-            db.pedidos.criar({
-              tipoEntrega: 'mesa',
-              nomeCliente: mesaNome,
-              mesa: mesaNome,
-              formaPagamento,
-              subtotal: total,
-              total,
-              status: 'entregue',
-              itens: (itensSupabase || []).map(i => ({
-                menuItemId: i.menu_item_id ?? null,
-                nomeItem: i.nome_item,
-                quantidade: i.quantidade,
-                precoUnitario: i.preco_unitario,
-                subtotal: i.subtotal ?? (i.preco_unitario * i.quantidade),
-              })),
-            })
-            console.log('[Realtime] pedido registrado no historico:', payload.new.id)
-          } catch (err) {
-            console.error('[Realtime] erro ao registrar pedido da mesa:', err.message)
-          }
-        }
-        // Qualquer ticket de cozinha que a mesa ainda tinha em aberto vira
-        // 'entregue' — a mesa ja pagou e foi embora, nao faz sentido continuar
-        // preso em "Novo"/"Preparando" na esteira.
-        try {
-          db.pedidosCozinha.resolverPorMesa(mesaNome)
-        } catch (err) {
-          console.error('[Realtime] erro ao resolver tickets de cozinha:', err.message)
-        }
-        // Impressao automatica se configurado
-        try {
-          const cfg = db.config.get()
-          if (cfg?.impressao_automatica) {
-            const itens = payload.new.itens || []
-            db.impressao.recibo({
-              tipo: 'mesa',
-              mesa: mesaNome,
-              formaPagamento: payload.new.forma_pagamento || 'dinheiro',
-              total: payload.new.total || 0,
-              itens,
-            })
-          }
-        } catch (err) {
-          console.error('[Realtime] erro ao imprimir recibo:', err.message)
         }
       })
       .subscribe(supervisor)
   }
 
   montarCanal()
+  void importarFechamentos()
+  const relogio = setInterval(importarFechamentos, 30_000)
+  relogio.unref?.()
+  return importarFechamentos
 }
 module.exports = {
   criarLoja,

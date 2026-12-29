@@ -226,6 +226,11 @@ contextBridge.exposeInMainWorld('api', {
 
   // Realtime eventos do garcom
   realtime: {
+    onVendaGarcom: (cb) => {
+      const ouvinte = () => cb()
+      ipcRenderer.on('realtime:vendaGarcom', ouvinte)
+      return () => ipcRenderer.removeListener('realtime:vendaGarcom', ouvinte)
+    },
     onNovoItem: (cb) => ipcRenderer.on('realtime:novoItem', (_, dados) => cb(dados)),
     onComandaFechada: (cb) => ipcRenderer.on('realtime:comandaFechada', (_, dados) => cb(dados)),
     off: () => {

@@ -19,6 +19,9 @@ export default function Caixa() {
   useEffect(() => {
     carregar()
     api.colaboradores.listar().then(setColaboradores).catch(() => setColaboradores([]))
+    return window.api?.realtime?.onVendaGarcom?.(() => {
+      carregar().catch(() => toast.error('Não foi possível atualizar o caixa.'))
+    })
   }, [])
 
   useEffect(() => { carregarHistorico() }, [diasHistorico])

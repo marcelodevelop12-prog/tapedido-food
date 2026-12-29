@@ -496,6 +496,10 @@ db.exec(`
   );
 `)
 
+if (!db.pragma('table_info(pedidos_cozinha)').some(c => c.name === 'comanda_supabase_id')) {
+  db.exec('ALTER TABLE pedidos_cozinha ADD COLUMN comanda_supabase_id TEXT')
+}
+
 // Equipe da loja (garçom, caixa, gerente...) — usado hoje so pra atribuir
 // quem abriu/fechou o caixa. `funcao` e texto livre (o cadastro sugere as
 // pre-definidas), nao FK: nao criamos uma segunda tabela so pra 3 opcoes fixas.
@@ -1752,10 +1756,13 @@ const dbModule = {
   // fechar) ────────────────────────────────────────────────────────────────
   pedidosCozinha: {
     criar(dados) {
+      const fechado = dados.comandaId && db.prepare(
+        'SELECT 1 FROM caixa_movimentacoes WHERE ref_externa = ?'
+      ).get('comanda:' + dados.comandaId)
       const result = db.prepare(`
-        INSERT INTO pedidos_cozinha (mesa, nome_item, quantidade, status, criado_em, status_alterado_em)
-        VALUES (?, ?, ?, 'recebido', ?, ?)
-      `).run(dados.mesa, dados.nomeItem, dados.quantidade, agora(), agora())
+        INSERT INTO pedidos_cozinha (mesa, nome_item, quantidade, status, criado_em, status_alterado_em, comanda_supabase_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(dados.mesa, dados.nomeItem, dados.quantidade, fechado ? 'entregue' : 'recebido', agora(), agora(), dados.comandaId ?? null)
       return db.prepare('SELECT * FROM pedidos_cozinha WHERE id = ?').get(result.lastInsertRowid)
     },
     // So o de hoje — ticket de cozinha e efemero, nao precisa de historico.
@@ -1888,6 +1895,34 @@ const dbModule = {
     },
     suprimento(dados) {
       return lancarAjusteCaixa('suprimento', 'total_suprimento', dados, 'Suprimento de caixa')
+    },
+    registrarFechamentoGarcom(fechamento) {
+      const { comanda_id: comandaId, mesa_nome: mesa, forma_pagamento: pagamento, itens } = fechamento
+      const total = Number(fechamento.total)
+      if (!comandaId || !mesa || !pagamento || !Array.isArray(itens) || !Number.isFinite(total) || total < 0) {
+        throw new Error('Fechamento do garçom inválido.')
+      }
+      const refExterna = 'comanda:' + comandaId
+      return db.transaction(() => {
+        if (db.prepare('SELECT 1 FROM caixa_movimentacoes WHERE ref_externa = ?').get(refExterna)) {
+          return { duplicada: true }
+        }
+        if (!dbModule.caixa.sessaoAtual()) return { caixaFechado: true }
+        const venda = dbModule.caixa.registrarVenda({
+          formaPagamento: pagamento, valor: total, descricao: 'Mesa fechada pelo garçom — ' + mesa, refExterna,
+        })
+        if (venda.erro || venda.aviso) throw new Error(venda.erro || venda.aviso)
+        if (venda.duplicada) return { duplicada: true }
+        const pedido = dbModule.pedidos.criar({
+          tipoEntrega: 'mesa', nomeCliente: mesa, mesa, formaPagamento: pagamento,
+          subtotal: total, total, status: 'entregue', itens,
+        })
+        db.prepare(`
+          UPDATE pedidos_cozinha SET status = 'entregue', status_alterado_em = ?
+          WHERE comanda_supabase_id = ? AND status NOT IN ('entregue', 'cancelado')
+        `).run(agora(), comandaId)
+        return { pedido }
+      }).immediate()
     },
     // Caminho unico de lancamento de venda. `refExterna` e opcional: quando
     // informada, a mesma venda nunca e lancada duas vezes (protege contra o
