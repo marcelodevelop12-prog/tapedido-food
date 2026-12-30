@@ -101,15 +101,18 @@ export default function Pedidos() {
     // continuaria mostrando "2 min" ate alguem mexer na tela.
     const relogio = setInterval(() => setAgora(Date.now()), 30000)
     let atualizarCozinha
-    const parar = window.api?.realtime?.onNovoItem?.(() => {
+    function reagendarAtualizacao() {
       clearTimeout(atualizarCozinha)
       atualizarCozinha = setTimeout(carregar, 120)
-    })
+    }
+    const pararNovosItens = window.api?.realtime?.onNovoItem?.(reagendarAtualizacao)
+    const pararCancelamentos = window.api?.realtime?.onItemCozinhaCancelado?.(reagendarAtualizacao)
     return () => {
       clearInterval(pollingRef.current)
       clearInterval(relogio)
       clearTimeout(atualizarCozinha)
-      parar?.()
+      pararNovosItens?.()
+      pararCancelamentos?.()
     }
   }, [])
 
@@ -155,7 +158,11 @@ export default function Pedidos() {
       if (pedido._origem === 'cozinha') {
         // Ticket de cozinha não é venda — não passa nem perto do caixa, só
         // muda de coluna na esteira.
-        await api.pedidosCozinha.atualizar({ id: pedido._idOriginal, status: novoStatus })
+        const atualizado = await api.pedidosCozinha.atualizar({ id: pedido._idOriginal, status: novoStatus })
+        if (atualizado?.status === 'cancelado' && novoStatus !== 'cancelado') {
+          await carregar()
+          return
+        }
       } else {
         await api.pedidos.atualizar({ id: pedido.id, status: novoStatus, ...extras })
 

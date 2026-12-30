@@ -236,6 +236,11 @@ contextBridge.exposeInMainWorld('api', {
       ipcRenderer.on('realtime:novoItem', ouvinte)
       return () => ipcRenderer.removeListener('realtime:novoItem', ouvinte)
     },
+    onItemCozinhaCancelado: (cb) => {
+      const ouvinte = () => cb()
+      ipcRenderer.on('realtime:itemCozinhaCancelado', ouvinte)
+      return () => ipcRenderer.removeListener('realtime:itemCozinhaCancelado', ouvinte)
+    },
     onComandaFechada: (cb) => ipcRenderer.on('realtime:comandaFechada', (_, dados) => cb(dados)),
     off: () => {
       ipcRenderer.removeAllListeners('realtime:novoItem')

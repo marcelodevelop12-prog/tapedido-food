@@ -537,12 +537,19 @@ function iniciarRealtime(lojaId, mainWindow, db) {
   if (!lojaId) return
 
   let canal = null
-  const importarCozinha = criarImportadorCozinha({
+  const { importar: importarCozinha, reconciliarCancelamentos } = criarImportadorCozinha({
     cliente: sb, lojaId,
     registrar: dados => db.pedidosCozinha.registrarItemRemoto(dados),
+    listarAtivos: comandas => db.pedidosCozinha.listarItensRemotosAtivos(comandas),
+    cancelar: ids => db.pedidosCozinha.cancelarItensRemotos(ids),
     aoNovoItem: item => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('realtime:novoItem', item)
+      }
+    },
+    aoCancelar: () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('realtime:itemCozinhaCancelado')
       }
     },
     aoFalhar: erro => console.error('[cozinha] sincronização pendente:', erro.message),
@@ -555,7 +562,10 @@ function iniciarRealtime(lojaId, mainWindow, db) {
       if (error) throw error
       return data
     },
-    registrar: (registro) => db.caixa.registrarFechamentoGarcom(registro),
+    registrar: async (registro) => {
+      await reconciliarCancelamentos([registro.comanda_id])
+      return db.caixa.registrarFechamentoGarcom(registro)
+    },
     confirmar: async (id) => {
       const { error } = await sb().from('fechamentos_garcom')
         .update({ confirmado_em: agora() }).eq('id', id).eq('loja_id', lojaId).is('confirmado_em', null)
@@ -623,6 +633,10 @@ function iniciarRealtime(lojaId, mainWindow, db) {
         filter: `loja_id=eq.${lojaId}`,
       }, async (payload) => {
         console.log('[Realtime] comandas UPDATE:', payload.new)
+        if (payload.new.status === 'aberta') {
+          void importarCozinha()
+          return
+        }
         if (payload.new.status !== 'fechada') return
         if (payload.new.forma_pagamento) {
           void importarFechamentos()

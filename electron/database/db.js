@@ -1798,18 +1798,33 @@ const dbModule = {
         return { novo: true }
       }).immediate()
     },
+    listarItensRemotosAtivos(comandas) {
+      return db.prepare(`
+        SELECT item_supabase_id FROM pedidos_cozinha
+        WHERE comanda_supabase_id IN (${comandas.map(() => '?').join(', ')})
+          AND item_supabase_id IS NOT NULL AND status IN ('recebido', 'em_preparo', 'pronto')
+      `).all(...comandas).map(item => item.item_supabase_id)
+    },
+    cancelarItensRemotos(ids) {
+      return db.prepare(`
+        UPDATE pedidos_cozinha SET status = 'cancelado', status_alterado_em = ?
+        WHERE item_supabase_id IN (${ids.map(() => '?').join(', ')})
+          AND status IN ('recebido', 'em_preparo', 'pronto')
+      `).run(agora(), ...ids).changes
+    },
     listar() {
       const hoje = new Date().toISOString().split('T')[0]
       return db.prepare(`
         SELECT * FROM pedidos_cozinha
         WHERE date(criado_em) = ?
            OR (item_supabase_id IS NOT NULL AND status IN ('recebido', 'em_preparo', 'pronto'))
+             OR (item_supabase_id IS NOT NULL AND status = 'cancelado' AND date(status_alterado_em) = ?)
         ORDER BY criado_em, id
-      `).all(hoje)
+      `).all(hoje, hoje)
     },
     atualizar(dados) {
       db.prepare(`
-        UPDATE pedidos_cozinha SET status = ?, status_alterado_em = ? WHERE id = ?
+        UPDATE pedidos_cozinha SET status = ?, status_alterado_em = ? WHERE id = ? AND status IS NOT 'cancelado'
       `).run(dados.status, agora(), dados.id)
       return db.prepare('SELECT * FROM pedidos_cozinha WHERE id = ?').get(dados.id)
     },

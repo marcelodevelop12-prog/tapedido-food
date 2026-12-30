@@ -52,11 +52,14 @@ function cliente() {
 function preparar() {
   const nouvinte = vi.fn()
   const falha = vi.fn()
-  const importar = criarImportadorCozinha({
+  const cancelou = vi.fn()
+  const { importar, reconciliarCancelamentos } = criarImportadorCozinha({
     cliente, lojaId: loja, registrar: dados => ctx.db.pedidosCozinha.registrarItemRemoto(dados),
-    aoNovoItem: nouvinte, aoFalhar: falha,
+    listarAtivos: ids => ctx.db.pedidosCozinha.listarItensRemotosAtivos(ids),
+    cancelar: ids => ctx.db.pedidosCozinha.cancelarItensRemotos(ids),
+    aoNovoItem: nouvinte, aoCancelar: cancelou, aoFalhar: falha,
   })
-  return { importar, nouvinte, falha }
+  return { importar, reconciliarCancelamentos, nouvinte, cancelou, falha }
 }
 
 describe('recuperação da cozinha do Garçom', () => {
@@ -105,5 +108,42 @@ describe('recuperação da cozinha do Garçom', () => {
     await importar()
     expect(ctx.db.pedidosCozinha.listar()).toHaveLength(0)
     expect(nouvinte).not.toHaveBeenCalled()
+  })
+
+  it('cancela um item em preparo só após confirmar que foi removido e mantém o cancelamento ao fechar', async () => {
+    const { importar, cancelou, falha } = preparar()
+    itens.push({ ...item('i1'), created_at: new Date(Date.now() - 26 * 3600000).toISOString() }, item('i2', 'Água'))
+    await importar()
+    const cozinha = ctx.db.pedidosCozinha
+    const cafe = cozinha.listar().find(ticket => ticket.item_supabase_id === 'i1')
+    cozinha.atualizar({ id: cafe.id, status: 'em_preparo' })
+    itens.shift()
+    online = false
+    await importar()
+    expect(falha).toHaveBeenCalledTimes(1)
+    expect(cozinha.listar().find(ticket => ticket.id === cafe.id).status).toBe('em_preparo')
+    online = true
+    await importar()
+    await importar()
+    expect(cancelou).toHaveBeenCalledTimes(1)
+    expect(cozinha.atualizar({ id: cafe.id, status: 'pronto' }).status).toBe('cancelado')
+
+    ctx.db.caixa.abrir({})
+    ctx.db.caixa.registrarFechamentoGarcom({ comanda_id: comanda.id, mesa_nome: 'Mesa de teste', forma_pagamento: 'PIX', total: 5, itens: [] })
+    expect(cozinha.listar().map(ticket => [ticket.item_supabase_id, ticket.status])).toEqual([
+      ['i1', 'cancelado'], ['i2', 'entregue'],
+    ])
+  })
+
+  it('verifica os itens de uma comanda que fechou antes da reconciliação periódica', async () => {
+    const { importar, reconciliarCancelamentos } = preparar()
+    itens.push(item('i1'), item('i2', 'Água'))
+    await importar()
+    itens.shift()
+    comanda.status = 'fechada'
+    await reconciliarCancelamentos([comanda.id])
+    expect(ctx.db.pedidosCozinha.listar().map(ticket => [ticket.item_supabase_id, ticket.status])).toEqual([
+      ['i1', 'cancelado'], ['i2', 'recebido'],
+    ])
   })
 })

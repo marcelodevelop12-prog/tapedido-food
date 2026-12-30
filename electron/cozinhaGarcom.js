@@ -1,8 +1,22 @@
 const TAMANHO_PAGINA = 50
 
-function criarImportadorCozinha({ cliente, lojaId, registrar, aoNovoItem, aoFalhar }) {
+function criarImportadorCozinha({ cliente, lojaId, registrar, listarAtivos, cancelar, aoNovoItem, aoCancelar, aoFalhar }) {
   let pendente
   let repetir = false
+
+  async function reconciliarCancelamentos(comandas) {
+    const ids = listarAtivos(comandas)
+    for (let inicio = 0; inicio < ids.length; inicio += TAMANHO_PAGINA) {
+      const lote = ids.slice(inicio, inicio + TAMANHO_PAGINA)
+      // Uma busca pelos próprios IDs evita tratar uma página incompleta como remoção.
+      const { data, error } = await cliente().from('comanda_itens').select('id')
+        .eq('loja_id', lojaId).in('comanda_id', comandas).in('id', lote)
+      if (error) throw error
+      const presentes = new Set(data.map(item => item.id))
+      const removidos = lote.filter(id => !presentes.has(id))
+      if (removidos.length && cancelar(removidos)) aoCancelar?.()
+    }
+  }
 
   async function recuperar() {
     const supabase = cliente()
@@ -53,11 +67,12 @@ function criarImportadorCozinha({ cliente, lojaId, registrar, aoNovoItem, aoFalh
         }
         if (itens.length < TAMANHO_PAGINA) break
       }
+      await reconciliarCancelamentos([...comandasPorId.keys()])
       if (comandas.length < TAMANHO_PAGINA) return
     }
   }
 
-  return () => {
+  function importar() {
     if (pendente) {
       repetir = true
       return pendente
@@ -70,6 +85,7 @@ function criarImportadorCozinha({ cliente, lojaId, registrar, aoNovoItem, aoFalh
     })().catch(erro => aoFalhar?.(erro)).finally(() => { pendente = null })
     return pendente
   }
+  return { importar, reconciliarCancelamentos }
 }
 
 module.exports = { criarImportadorCozinha }

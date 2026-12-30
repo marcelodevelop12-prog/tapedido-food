@@ -11,7 +11,7 @@ function criarImportadorFechamentos({ listar, registrar, confirmar, aoRegistrar,
       for (const registro of registros) {
         cursor = registro.id
         try {
-          const resultado = registrar(registro)
+          const resultado = await registrar(registro)
           if (resultado.caixaFechado) return
           if (!resultado.duplicada) aoRegistrar?.(registro)
           await confirmar(registro.id)
