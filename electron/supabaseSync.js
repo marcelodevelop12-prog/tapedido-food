@@ -7,6 +7,7 @@ const ws = require('ws')
 const sessao = require('./sessaoSupabase')
 const { criarSupervisor } = require('./realtimeSupervisor')
 const { criarImportadorFechamentos } = require('./fechamentosGarcom')
+const { criarImportadorCozinha } = require('./cozinhaGarcom')
 
 const SUPABASE_URL = sessao.SUPABASE_URL
 const SUPABASE_ANON_KEY = sessao.SUPABASE_ANON_KEY
@@ -532,58 +533,20 @@ async function reconciliarMesasStartup(rawDb, lojaId) {
 
 // ── Realtime ──────────────────────────────────────────────────────────────────
 
-// Cache de comanda_id -> pertence a esta loja. Evita uma consulta por item.
-// Como o canal recebe itens de TODAS as lojas, o cache cresceria sem limite num
-// PDV que fica dias ligado. Descarta a entrada mais antiga ao atingir o teto.
-const donoDaComanda = new Map()
-const LIMITE_CACHE_COMANDAS = 500
-
-function lembrarDono(comandaId, pertence) {
-  if (donoDaComanda.size >= LIMITE_CACHE_COMANDAS) {
-    const maisAntiga = donoDaComanda.keys().next().value
-    donoDaComanda.delete(maisAntiga)
-  }
-  donoDaComanda.set(comandaId, pertence)
-}
-
-async function itemPertenceALoja(comandaId, lojaId) {
-  if (!comandaId) return false
-  if (donoDaComanda.has(comandaId)) return donoDaComanda.get(comandaId)
-  try {
-    const { data, error } = await sb()
-      .from('comandas')
-      .select('id')
-      .eq('id', comandaId)
-      .eq('loja_id', lojaId)
-      .maybeSingle()
-    if (error) return false
-    const pertence = !!data
-    lembrarDono(comandaId, pertence)
-    return pertence
-  } catch {
-    return false
-  }
-}
-
-// `comandas` no Supabase nao guarda o nome da mesa — so `mesa_id`. Precisa
-// buscar em `mesas` pelo numero/nome pra identificar qual mesa fez o pedido;
-// sem isto todo ticket de cozinha e todo pedido fechado pelo garcom mostrava
-// so "Mesa" generico, sem dizer qual.
-async function resolverNomeMesa(mesaId) {
-  if (!mesaId) return 'Mesa'
-  try {
-    const { data } = await sb().from('mesas').select('numero, nome').eq('id', mesaId).maybeSingle()
-    if (!data) return 'Mesa'
-    return data.nome || `Mesa ${data.numero}`
-  } catch {
-    return 'Mesa'
-  }
-}
-
 function iniciarRealtime(lojaId, mainWindow, db) {
   if (!lojaId) return
 
   let canal = null
+  const importarCozinha = criarImportadorCozinha({
+    cliente: sb, lojaId,
+    registrar: dados => db.pedidosCozinha.registrarItemRemoto(dados),
+    aoNovoItem: item => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('realtime:novoItem', item)
+      }
+    },
+    aoFalhar: erro => console.error('[cozinha] sincronização pendente:', erro.message),
+  })
   const importarFechamentos = criarImportadorFechamentos({
     listar: async (cursor) => {
       const { data, error } = await sb().from('fechamentos_garcom')
@@ -629,7 +592,10 @@ function iniciarRealtime(lojaId, mainWindow, db) {
     },
     aoEstado: (estado) => {
       console.log('[Realtime] saude do canal:', estado)
-      if (estado === 'ok') void importarFechamentos()
+      if (estado === 'ok') {
+        void importarFechamentos()
+        void importarCozinha()
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('realtime:estado', { canal: 'pdv-realtime', estado })
       }
@@ -648,34 +614,7 @@ function iniciarRealtime(lojaId, mainWindow, db) {
         // derivada da comanda, entao nao da para forjar pelo payload.
         filter: `loja_id=eq.${lojaId}`,
       }, async (payload) => {
-        // Segunda barreira, de proposito: se o filtro acima for removido ou
-        // configurado errado um dia, o vazamento nao volta silenciosamente.
-        // O resultado fica em cache, entao custa uma consulta por comanda.
-        if (!(await itemPertenceALoja(payload.new.comanda_id, lojaId))) return
-        console.log('[Realtime] comanda_itens INSERT:', payload.new)
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('realtime:novoItem', payload.new)
-        }
-        // Vira um ticket de cozinha na esteira de Pedidos (Novo -> Preparando ->
-        // Pronto), igual delivery. Antes disto, item pedido pelo garcom nao
-        // aparecia em lugar nenhum ate a conta fechar — a cozinha nao tinha como
-        // saber que tinha pedido novo.
-        try {
-          const { data: comanda } = await sb()
-            .from('comandas')
-            .select('mesa_id')
-            .eq('id', payload.new.comanda_id)
-            .maybeSingle()
-          const mesaNome = await resolverNomeMesa(comanda?.mesa_id)
-          db.pedidosCozinha.criar({
-            comandaId: payload.new.comanda_id,
-            mesa: mesaNome,
-            nomeItem: payload.new.nome_item,
-            quantidade: payload.new.quantidade,
-          })
-        } catch (err) {
-          console.error('[Realtime] erro ao criar ticket de cozinha:', err.message)
-        }
+        if (payload.new?.loja_id === lojaId) await importarCozinha()
       })
       .on('postgres_changes', {
         event: 'UPDATE',
@@ -696,7 +635,11 @@ function iniciarRealtime(lojaId, mainWindow, db) {
 
   montarCanal()
   void importarFechamentos()
-  const relogio = setInterval(importarFechamentos, 30_000)
+  void importarCozinha()
+  const relogio = setInterval(() => {
+    void importarFechamentos()
+    void importarCozinha()
+  }, 30_000)
   relogio.unref?.()
   return importarFechamentos
 }

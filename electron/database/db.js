@@ -500,6 +500,14 @@ if (!db.pragma('table_info(pedidos_cozinha)').some(c => c.name === 'comanda_supa
   db.exec('ALTER TABLE pedidos_cozinha ADD COLUMN comanda_supabase_id TEXT')
 }
 
+if (!db.pragma('table_info(pedidos_cozinha)').some(c => c.name === 'item_supabase_id')) {
+  db.exec('ALTER TABLE pedidos_cozinha ADD COLUMN item_supabase_id TEXT')
+}
+db.exec(`
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_pedidos_cozinha_item_supabase
+  ON pedidos_cozinha(item_supabase_id) WHERE item_supabase_id IS NOT NULL
+`)
+
 // Equipe da loja (garçom, caixa, gerente...) — usado hoje so pra atribuir
 // quem abriu/fechou o caixa. `funcao` e texto livre (o cadastro sugere as
 // pre-definidas), nao FK: nao criamos uma segunda tabela so pra 3 opcoes fixas.
@@ -1760,16 +1768,43 @@ const dbModule = {
         'SELECT 1 FROM caixa_movimentacoes WHERE ref_externa = ?'
       ).get('comanda:' + dados.comandaId)
       const result = db.prepare(`
-        INSERT INTO pedidos_cozinha (mesa, nome_item, quantidade, status, criado_em, status_alterado_em, comanda_supabase_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(dados.mesa, dados.nomeItem, dados.quantidade, fechado ? 'entregue' : 'recebido', agora(), agora(), dados.comandaId ?? null)
+        INSERT INTO pedidos_cozinha (mesa, nome_item, quantidade, status, criado_em, status_alterado_em, comanda_supabase_id, item_supabase_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(dados.mesa, dados.nomeItem, dados.quantidade, fechado ? 'entregue' : 'recebido',
+        dados.criadoEm ?? agora(), agora(), dados.comandaId ?? null, dados.itemId ?? null)
       return db.prepare('SELECT * FROM pedidos_cozinha WHERE id = ?').get(result.lastInsertRowid)
     },
-    // So o de hoje — ticket de cozinha e efemero, nao precisa de historico.
+    registrarItemRemoto(dados) {
+      if (!dados.itemId || !dados.comandaId) throw new Error('Item de cozinha sem referência remota.')
+      return db.transaction(() => {
+        const existe = db.prepare('SELECT 1 FROM pedidos_cozinha WHERE item_supabase_id = ?').get(dados.itemId)
+        if (existe) return { novo: false }
+
+        // O Food 1.4.2 guardava a comanda, mas não o ID do item. Reaproveita
+        // o ticket correspondente, sem mudar seu estado na cozinha.
+        const legado = db.prepare(`
+          SELECT id FROM pedidos_cozinha
+          WHERE item_supabase_id IS NULL AND comanda_supabase_id = ?
+            AND nome_item = ? AND quantidade = ?
+            AND julianday(criado_em) >= julianday(?)
+            AND julianday(criado_em) <= julianday(?, '+5 minutes')
+          ORDER BY criado_em, id LIMIT 1
+        `).get(dados.comandaId, dados.nomeItem, dados.quantidade, dados.criadoEm, dados.criadoEm)
+        if (legado) {
+          db.prepare('UPDATE pedidos_cozinha SET item_supabase_id = ? WHERE id = ?').run(dados.itemId, legado.id)
+          return { novo: false }
+        }
+        dbModule.pedidosCozinha.criar(dados)
+        return { novo: true }
+      }).immediate()
+    },
     listar() {
       const hoje = new Date().toISOString().split('T')[0]
       return db.prepare(`
-        SELECT * FROM pedidos_cozinha WHERE date(criado_em) = ? ORDER BY criado_em
+        SELECT * FROM pedidos_cozinha
+        WHERE date(criado_em) = ?
+           OR (item_supabase_id IS NOT NULL AND status IN ('recebido', 'em_preparo', 'pronto'))
+        ORDER BY criado_em, id
       `).all(hoje)
     },
     atualizar(dados) {

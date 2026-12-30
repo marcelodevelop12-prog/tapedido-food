@@ -100,7 +100,17 @@ export default function Pedidos() {
     // O contador de minutos precisa andar sozinho. Sem isto, um pedido parado
     // continuaria mostrando "2 min" ate alguem mexer na tela.
     const relogio = setInterval(() => setAgora(Date.now()), 30000)
-    return () => { clearInterval(pollingRef.current); clearInterval(relogio) }
+    let atualizarCozinha
+    const parar = window.api?.realtime?.onNovoItem?.(() => {
+      clearTimeout(atualizarCozinha)
+      atualizarCozinha = setTimeout(carregar, 120)
+    })
+    return () => {
+      clearInterval(pollingRef.current)
+      clearInterval(relogio)
+      clearTimeout(atualizarCozinha)
+      parar?.()
+    }
   }, [])
 
   async function carregar() {
